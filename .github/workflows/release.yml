@@ -9,7 +9,24 @@ permissions:
   contents: write
 
 jobs:
+  # actions/checkout cannot clone SHA-256 object-format repos (actions/checkout#1843).
+  # Create the shared tag once so the matrix does not race on createRelease.
+  prepare-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ensure GitHub Release exists
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if ! gh release view latest --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create latest --repo "$GITHUB_REPOSITORY" \
+              --title "YourMiniDB (Latest Main Build)" \
+              --target "$GITHUB_SHA" \
+              --notes "Latest build from main."
+          fi
+
   release:
+    needs: prepare-release
     strategy:
       fail-fast: false
       matrix:
@@ -23,7 +40,17 @@ jobs:
 
     runs-on: ${{ matrix.platform }}
     steps:
-      - uses: actions/checkout@v4
+      # actions/checkout@v4 fails on this SHA-256 repo ("couldn't find remote ref").
+      - name: Checkout (SHA-256)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          git init --object-format=sha256
+          git remote add origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git fetch --depth=1 origin "${GITHUB_REF}"
+          git checkout -B "${GITHUB_REF_NAME}" FETCH_HEAD
+          git remote set-url origin "https://github.com/${GITHUB_REPOSITORY}.git"
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
