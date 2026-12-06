@@ -3,6 +3,7 @@ name = "yourminidb"
 version = "0.1.0"
 description = "Lightweight cross-platform desktop database client"
 authors = ["DamarKusumo"]
+license = "MIT"
 edition = "2024"
 
 [lib]

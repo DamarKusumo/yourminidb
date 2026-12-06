@@ -30,3 +30,9 @@ Pushing to `main` triggers `.github/workflows/release.yml`, which builds install
 ## Settings
 
 CLI binary paths (`pg_dump`, `pg_restore`, `mysqldump`, `mysql`, `sqlite3`) auto-detect from `PATH` and can be overridden in **Settings**. Passwords are stored in the OS credential manager via `keyring`.
+
+## License
+
+[MIT](LICENSE) © DamarKusumo
+
+Free to use, modify, and fork. Redistributions must keep the copyright notice and license (credit to the original author).
