@@ -27,3 +27,5 @@ src-tauri/gen
 *.njsproj
 *.sln
 *.sw?
+.e2e-bin/
+.e2e-out/

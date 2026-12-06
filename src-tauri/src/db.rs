@@ -152,9 +152,11 @@ pub async fn list_databases(pool: &DbPool) -> Result<Vec<String>, String> {
                 .fetch_all(p)
                 .await
                 .map_err(|e| e.to_string())?;
+            // SHOW DATABASES returns VARBINARY on MySQL 8 — decode as bytes.
             Ok(rows
                 .iter()
-                .map(|r| r.get::<String, _>(0))
+                .filter_map(|r| r.try_get::<Vec<u8>, _>(0).ok())
+                .map(|b| String::from_utf8_lossy(&b).into_owned())
                 .filter(|d| {
                     !matches!(
                         d.as_str(),
@@ -222,9 +224,10 @@ pub async fn list_tables(
         }
         DbPool::MySql(p) => {
             let db = database.filter(|d| !d.is_empty());
+            // CAST: MySQL 8 returns ENUM table_type as BINARY to sqlx.
             let rows = if let Some(db) = db {
                 sqlx::query(
-                    "SELECT table_name AS name, table_type AS kind \
+                    "SELECT CAST(table_name AS CHAR) AS name, CAST(table_type AS CHAR) AS kind \
                      FROM information_schema.tables WHERE table_schema = ? \
                      ORDER BY table_name",
                 )
@@ -234,7 +237,7 @@ pub async fn list_tables(
                 .map_err(|e| e.to_string())?
             } else {
                 sqlx::query(
-                    "SELECT table_name AS name, table_type AS kind \
+                    "SELECT CAST(table_name AS CHAR) AS name, CAST(table_type AS CHAR) AS kind \
                      FROM information_schema.tables \
                      WHERE table_schema = DATABASE() ORDER BY table_name",
                 )
@@ -322,9 +325,13 @@ pub async fn get_table_metadata(
         }
         DbPool::MySql(p) => {
             let db = database.filter(|d| !d.is_empty());
+            // CAST: ENUM is_nullable/column_key decode as BINARY under sqlx.
             let rows = if let Some(db) = db {
                 sqlx::query(
-                    "SELECT column_name, data_type, is_nullable, column_key \
+                    "SELECT CAST(column_name AS CHAR) AS column_name, \
+                     CAST(data_type AS CHAR) AS data_type, \
+                     CAST(is_nullable AS CHAR) AS is_nullable, \
+                     CAST(column_key AS CHAR) AS column_key \
                      FROM information_schema.columns \
                      WHERE table_schema = ? AND table_name = ? \
                      ORDER BY ordinal_position",
@@ -336,7 +343,10 @@ pub async fn get_table_metadata(
                 .map_err(|e| e.to_string())?
             } else {
                 sqlx::query(
-                    "SELECT column_name, data_type, is_nullable, column_key \
+                    "SELECT CAST(column_name AS CHAR) AS column_name, \
+                     CAST(data_type AS CHAR) AS data_type, \
+                     CAST(is_nullable AS CHAR) AS is_nullable, \
+                     CAST(column_key AS CHAR) AS column_key \
                      FROM information_schema.columns \
                      WHERE table_schema = DATABASE() AND table_name = ? \
                      ORDER BY ordinal_position",

@@ -211,9 +211,17 @@ pub fn build_command(
             if o.tables.is_empty() {
                 // no -t filters
             } else {
+                // Bare -t names resolve via search_path, not -n schemas — qualify when known.
                 for t in &o.tables {
-                    args.push("-t".into());
-                    args.push(t.clone());
+                    if t.contains('.') || o.schemas.is_empty() {
+                        args.push("-t".into());
+                        args.push(t.clone());
+                    } else {
+                        for s in &o.schemas {
+                            args.push("-t".into());
+                            args.push(format!("{s}.{t}"));
+                        }
+                    }
                 }
             }
             if o.schema_only {
@@ -315,8 +323,15 @@ pub fn build_command(
                 args.push(s.clone());
             }
             for t in &o.tables {
-                args.push("-t".into());
-                args.push(t.clone());
+                if t.contains('.') || o.schemas.is_empty() {
+                    args.push("-t".into());
+                    args.push(t.clone());
+                } else {
+                    for s in &o.schemas {
+                        args.push("-t".into());
+                        args.push(format!("{s}.{t}"));
+                    }
+                }
             }
             if o.verbose {
                 args.push("--verbose".into());
@@ -454,22 +469,22 @@ fn quote_for_display(s: &str) -> String {
 
 // ---- Job execution ----
 
-#[derive(Serialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct JobLog {
     pub job_id: String,
     pub stream: String, // "stdout" | "stderr" | "system"
     pub line: String,
 }
 
-#[derive(Serialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct JobExit {
     pub job_id: String,
     pub code: Option<i32>,
     pub success: bool,
 }
 
-pub async fn start_job(
-    app: AppHandle,
+pub async fn start_job<R: tauri::Runtime>(
+    app: AppHandle<R>,
     state: SharedState,
     password: String,
     spec: BackupJobSpec,
@@ -690,12 +705,12 @@ fn sqlite_cancels(
     SQLITE_CANCELS.get_or_init(Default::default)
 }
 
-fn sqlite_backup(
+fn sqlite_backup<R: tauri::Runtime>(
     src: &str,
     dst: &str,
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     job_id: &str,
-    app: &AppHandle,
+    app: &AppHandle<R>,
 ) -> Result<(), String> {
     use rusqlite::backup::Backup;
     use rusqlite::Connection;

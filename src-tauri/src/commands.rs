@@ -39,15 +39,20 @@ pub async fn save_connection(
     if config.name.trim().is_empty() {
         return Err("Connection name is required".into());
     }
-    let mut cfg = config;
-    let pw = cfg.password.take(); // never write password to disk config
+    // Keep password in memory for this session; persist() strips it before disk write.
+    let cfg = config;
+    let pw = cfg.password.clone();
 
     {
         let mut mgr = state.manager.write().await;
         mgr.configs.insert(cfg.id.clone(), cfg.clone());
     }
     if let Some(pw) = pw {
-        store_password(&cfg.id, &pw)?;
+        if !pw.is_empty() {
+            store_password(&cfg.id, &pw)?;
+        } else {
+            delete_password(&cfg.id);
+        }
     }
     persist(&state).await
 }
@@ -263,8 +268,8 @@ pub async fn preview_backup_command(
 }
 
 #[tauri::command]
-pub async fn start_backup_restore_job(
-    app: AppHandle,
+pub async fn start_backup_restore_job<R: tauri::Runtime>(
+    app: AppHandle<R>,
     state: tauri::State<'_, SharedState>,
     password: String,
     spec: BackupJobSpec,
@@ -288,11 +293,15 @@ async fn persist(state: &SharedState) -> Result<(), String> {
         d.clone()
     };
     let Some(dir) = dir else { return Ok(()) };
-    let (connections, settings) = {
+    let (mut connections, settings) = {
         let mgr = state.manager.read().await;
         let s = state.settings.read().await.clone();
         (mgr.configs.values().cloned().collect::<Vec<_>>(), s)
     };
+    // Never write passwords to disk — they live in keyring + memory only.
+    for c in &mut connections {
+        c.password = None;
+    }
     let cfg = crate::state::DiskConfig {
         connections,
         settings,
