@@ -9,19 +9,22 @@ fn err<E: std::fmt::Display>(e: E) -> String {
 
 // ---- Connections ----
 
+/// IPC DTO: never includes `password` (only `has_password`).
+fn to_saved(c: &ConnectionConfig) -> SavedConnection {
+    let mut cfg = c.clone();
+    cfg.password = None;
+    SavedConnection {
+        config: cfg,
+        has_password: c.password.is_some() || load_password(&c.id).is_some(),
+    }
+}
+
 #[tauri::command]
 pub async fn list_connections(
     state: tauri::State<'_, SharedState>,
 ) -> Result<Vec<SavedConnection>, String> {
     let mgr = state.manager.read().await;
-    let mut out: Vec<SavedConnection> = mgr
-        .configs
-        .values()
-        .map(|c| SavedConnection {
-            config: c.clone(),
-            has_password: c.password.is_some() || load_password(&c.id).is_some(),
-        })
-        .collect();
+    let mut out: Vec<SavedConnection> = mgr.configs.values().map(to_saved).collect();
     out.sort_by(|a, b| {
         a.config
             .name
@@ -310,4 +313,46 @@ async fn persist(state: &SharedState) -> Result<(), String> {
     // Create the config dir itself (not just its parent) — first save fails otherwise.
     std::fs::create_dir_all(&dir).map_err(err)?;
     std::fs::write(crate::state::config_file(&dir), json).map_err(err)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cfg_with_pw(pw: Option<&str>) -> ConnectionConfig {
+        ConnectionConfig {
+            id: "test-id".into(),
+            name: "n".into(),
+            db_type: "postgres".into(),
+            host: "localhost".into(),
+            port: Some(5432),
+            username: "u".into(),
+            database: "d".into(),
+            path: String::new(),
+            ssl_mode: String::new(),
+            password: pw.map(String::from),
+        }
+    }
+
+    #[test]
+    fn list_dto_never_serializes_password() {
+        let saved = to_saved(&cfg_with_pw(Some("super-secret")));
+        assert!(saved.has_password);
+        let json = serde_json::to_string(&saved).unwrap();
+        assert!(
+            !json.contains("super-secret"),
+            "password leaked to IPC: {json}"
+        );
+        // `"password"` key must be absent (has_password is fine)
+        assert!(
+            !json.contains("\"password\""),
+            "password field present: {json}"
+        );
+        assert!(json.contains("has_password"));
+
+        let none = to_saved(&cfg_with_pw(None));
+        assert!(!none.has_password);
+        let json2 = serde_json::to_string(&none).unwrap();
+        assert!(!json2.contains("\"password\""));
+    }
 }

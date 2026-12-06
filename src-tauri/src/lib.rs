@@ -72,9 +72,7 @@ pub fn command_handler<R: tauri::Runtime>() -> tauri::Builder<R> {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     command_handler::<tauri::Wry>()
-        .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_shell::init())
         .setup(|app| {
             init_app_state(app);
             Ok(())
