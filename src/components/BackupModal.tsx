@@ -119,13 +119,29 @@ export default function BackupModal({ tab, onClose, onError }: Props) {
       ? null
       : flags.extended_insert === "on";
 
-  // Resolve connection db_type once
+  // Resolve connection details once (type + host/username for backup CLI)
   const [connType, setConnType] = useState<"postgres" | "mysql" | "sqlite">("postgres");
+  const [connMeta, setConnMeta] = useState<{
+    host: string;
+    port: number | null;
+    username: string;
+    path: string;
+    db_type: string;
+  } | null>(null);
   useEffect(() => {
     void (async () => {
       const list = await api.listConnections().catch(() => []);
       const c = list.find((x) => x.id === tab.connectionId);
-      if (c) setConnType(c.db_type);
+      if (c) {
+        setConnType(c.db_type);
+        setConnMeta({
+          host: c.host,
+          port: c.port ?? null,
+          username: c.username,
+          path: c.path,
+          db_type: c.db_type,
+        });
+      }
     })();
   }, [tab.connectionId]);
 
@@ -266,11 +282,20 @@ export default function BackupModal({ tab, onClose, onError }: Props) {
     inputPath,
   ]);
 
-  // Enrich host/username/password from saved connection for preview + run
+  // Fill host/username/path from the saved connection so preview and run match.
   const enrichedSpec = useMemo(() => {
     if (!spec) return null;
-    return { ...spec } as BackupJobSpec;
-  }, [spec]);
+    const s = { ...spec } as Record<string, unknown>;
+    if (connMeta && "host" in s) {
+      s.host = connMeta.host;
+      if (connMeta.port != null) s.port = connMeta.port;
+      s.username = connMeta.username;
+      if (connMeta.db_type === "sqlite" && s.kind === "sqlite_backup") {
+        s.source_path = connMeta.path;
+      }
+    }
+    return s as unknown as BackupJobSpec;
+  }, [spec, connMeta]);
 
   // Live preview
   useEffect(() => {
@@ -292,28 +317,13 @@ export default function BackupModal({ tab, onClose, onError }: Props) {
     };
   }, [enrichedSpec, password]);
 
-  // Fill host/username from connection before start — merge in start handler
   const start = async () => {
     if (!enrichedSpec) return;
     try {
-      const list = await api.listConnections();
-      const c = list.find((x) => x.id === tab.connectionId);
-      let spec2 = { ...enrichedSpec } as Record<string, unknown>;
-      if (c && "host" in spec2) {
-        spec2.host = c.host;
-        spec2.port = c.port ?? spec2.port;
-        spec2.username = c.username;
-        if (c.db_type === "sqlite" && spec2.kind === "sqlite_backup") {
-          spec2.source_path = c.path;
-        }
-      }
       setLogs([]);
       setExit(null);
       setRunning(true);
-      const started = await api.startBackupRestoreJob(
-        password,
-        spec2 as unknown as BackupJobSpec,
-      );
+      const started = await api.startBackupRestoreJob(password, enrichedSpec);
       setJob(started);
       setPreview(started.preview);
       setActiveTab("preview");

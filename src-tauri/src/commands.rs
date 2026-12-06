@@ -307,8 +307,7 @@ async fn persist(state: &SharedState) -> Result<(), String> {
         settings,
     };
     let json = serde_json::to_string_pretty(&cfg).map_err(err)?;
-    if let Some(parent) = dir.parent() {
-        std::fs::create_dir_all(parent).map_err(err)?;
-    }
+    // Create the config dir itself (not just its parent) — first save fails otherwise.
+    std::fs::create_dir_all(&dir).map_err(err)?;
     std::fs::write(crate::state::config_file(&dir), json).map_err(err)
 }
