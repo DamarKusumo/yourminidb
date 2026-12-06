@@ -1,0 +1,203 @@
+import { useCallback, useEffect, useState } from "react";
+import { api } from "./api";
+import type { ConnectionConfig, OpenTab, SavedConnection } from "./types";
+import Sidebar from "./components/Sidebar";
+import DataView from "./components/DataView";
+import ConnectionDialog from "./components/ConnectionDialog";
+import SettingsModal from "./components/SettingsModal";
+import BackupModal from "./components/BackupModal";
+
+export default function App() {
+  const [connections, setConnections] = useState<SavedConnection[]>([]);
+  const [connectedIds, setConnectedIds] = useState<Set<string>>(new Set());
+  const [tabs, setTabs] = useState<OpenTab[]>([]);
+  const [activeKey, setActiveKey] = useState<string | null>(null);
+  const [showConnDialog, setShowConnDialog] = useState(false);
+  const [editingConn, setEditingConn] = useState<ConnectionConfig | null>(null);
+  const [showSettings, setShowSettings] = useState(false);
+  const [backupTab, setBackupTab] = useState<OpenTab | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  const refreshConnections = useCallback(async () => {
+    try {
+      const list = await api.listConnections();
+      setConnections(list);
+      const ids = new Set<string>();
+      await Promise.all(
+        list.map(async (c) => {
+          if (await api.isConnected(c.id)) ids.add(c.id);
+        }),
+      );
+      setConnectedIds(ids);
+    } catch (e) {
+      setError(String(e));
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshConnections();
+  }, [refreshConnections]);
+
+  const openTable = (tab: OpenTab) => {
+    setTabs((prev) => {
+      const existing = prev.find((t) => t.key === tab.key);
+      if (existing) return prev;
+      return [...prev, tab];
+    });
+    setActiveKey(tab.key);
+  };
+
+  const closeTab = (key: string) => {
+    setTabs((prev) => {
+      const next = prev.filter((t) => t.key !== key);
+      setActiveKey((cur) => {
+        if (cur !== key) return cur;
+        return next.length ? next[next.length - 1].key : null;
+      });
+      return next;
+    });
+  };
+
+  const activeTab = tabs.find((t) => t.key === activeKey) ?? null;
+
+  return (
+    <div className="flex h-full flex-col bg-zinc-950 text-zinc-200">
+      {/* Title bar / toolbar */}
+      <header className="flex h-10 shrink-0 items-center justify-between border-b border-zinc-800 bg-zinc-900 px-3">
+        <div className="flex items-center gap-2 text-sm font-semibold text-zinc-100">
+          <span className="inline-block h-2.5 w-2.5 rounded-sm bg-emerald-500" />
+          YourMiniDB
+        </div>
+        <div className="flex items-center gap-2">
+          <button
+            className="rounded px-2 py-1 text-xs text-zinc-300 hover:bg-zinc-800"
+            onClick={() => {
+              setEditingConn(null);
+              setShowConnDialog(true);
+            }}
+          >
+            + Connection
+          </button>
+          <button
+            className="rounded px-2 py-1 text-xs text-zinc-300 hover:bg-zinc-800"
+            onClick={() => setShowSettings(true)}
+          >
+            Settings
+          </button>
+        </div>
+      </header>
+
+      <div className="flex min-h-0 flex-1">
+        <Sidebar
+          connections={connections}
+          connectedIds={connectedIds}
+          onOpenTable={openTable}
+          onRefresh={refreshConnections}
+          onEdit={(c) => {
+            setEditingConn({
+              id: c.id,
+              name: c.name,
+              db_type: c.db_type,
+              host: c.host,
+              port: c.port ?? null,
+              username: c.username,
+              database: c.database,
+              path: c.path,
+              ssl_mode: c.ssl_mode,
+              password: null,
+            });
+            setShowConnDialog(true);
+          }}
+          onDelete={async (id) => {
+            try {
+              await api.deleteConnection(id);
+              setTabs((prev) => prev.filter((t) => t.connectionId !== id));
+              await refreshConnections();
+            } catch (e) {
+              setError(String(e));
+            }
+          }}
+          onBackup={(tab) => setBackupTab(tab)}
+        />
+
+        <main className="flex min-w-0 flex-1 flex-col">
+          {/* Tab strip */}
+          {tabs.length > 0 && (
+            <div className="flex h-9 shrink-0 items-end gap-0 overflow-x-auto border-b border-zinc-800 bg-zinc-900/60">
+              {tabs.map((t) => (
+                <div
+                  key={t.key}
+                  className={`group flex max-w-56 cursor-pointer items-center gap-2 border-r border-zinc-800 px-3 py-1.5 text-xs ${
+                    t.key === activeKey
+                      ? "bg-zinc-950 text-emerald-400"
+                      : "text-zinc-400 hover:bg-zinc-800/60 hover:text-zinc-200"
+                  }`}
+                  onClick={() => setActiveKey(t.key)}
+                >
+                  <span className="truncate">{t.table}</span>
+                  <button
+                    className="ml-auto rounded px-1 text-zinc-500 hover:text-zinc-200"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      closeTab(t.key);
+                    }}
+                    title="Close"
+                  >
+                    ×
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+
+          <div className="min-h-0 flex-1">
+            {activeTab ? (
+              <DataView
+                key={activeTab.key}
+                tab={activeTab}
+                onBackup={() => setBackupTab(activeTab)}
+              />
+            ) : (
+              <div className="flex h-full flex-col items-center justify-center gap-2 text-zinc-500">
+                <div className="text-4xl">🗄️</div>
+                <div className="text-sm">
+                  Connect to a database and double-click a table to open it
+                </div>
+              </div>
+            )}
+          </div>
+        </main>
+      </div>
+
+      {error && (
+        <div className="fixed right-4 bottom-4 z-50 max-w-md rounded border border-red-800 bg-red-950/90 px-3 py-2 text-xs text-red-200 shadow-lg">
+          <div className="mb-1 flex justify-between gap-4">
+            <span className="font-semibold">Error</span>
+            <button onClick={() => setError(null)}>×</button>
+          </div>
+          <pre className="whitespace-pre-wrap">{error}</pre>
+        </div>
+      )}
+
+      {showConnDialog && (
+        <ConnectionDialog
+          initial={editingConn}
+          onClose={() => setShowConnDialog(false)}
+          onSaved={async () => {
+            setShowConnDialog(false);
+            await refreshConnections();
+          }}
+          onError={setError}
+        />
+      )}
+
+      {showSettings && (
+        <SettingsModal onClose={() => setShowSettings(false)} onError={setError} />
+      )}
+
+      {backupTab && (
+        <BackupModal tab={backupTab} onClose={() => setBackupTab(null)} onError={setError} />
+      )}
+    </div>
+  );
+}

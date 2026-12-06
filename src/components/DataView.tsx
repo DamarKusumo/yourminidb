@@ -1,0 +1,394 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  createColumnHelper,
+  tableFeatures,
+  useTable,
+  type SortingState,
+} from "@tanstack/react-table";
+import { useVirtualizer } from "@tanstack/react-virtual";
+import { api } from "../api";
+import type { Cell, ColumnMeta, OpenTab, SortCol } from "../types";
+import CellInspector, { cellToDisplay } from "./CellInspector";
+
+/** Row shape: index + one Cell per column (column set is dynamic). */
+type RowData = Cell[];
+
+const PAGE_PRESETS = [200, 500, 1000];
+
+interface Props {
+  tab: OpenTab;
+  onBackup: () => void;
+}
+
+export default function DataView({ tab, onBackup }: Props) {
+  const [columns, setColumns] = useState<ColumnMeta[]>([]);
+  const [rows, setRows] = useState<RowData[]>([]);
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(200);
+  const [pageSizeInput, setPageSizeInput] = useState("200");
+  const [allRows, setAllRows] = useState(false);
+  const [hasMore, setHasMore] = useState(false);
+  const [filter, setFilter] = useState("");
+  const [filterDraft, setFilterDraft] = useState("");
+  const [sorting, setSorting] = useState<SortingState>([]);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [inspector, setInspector] = useState<{
+    col: ColumnMeta;
+    cell: Cell;
+  } | null>(null);
+
+  const scrollRef = useRef<HTMLDivElement>(null);
+
+  const fetchPage = useCallback(
+    async (p: number, size: number, sort: SortCol[], filt: string) => {
+      setLoading(true);
+      setError(null);
+      try {
+        const res = await api.queryTableData({
+          connection_id: tab.connectionId,
+          database: tab.database ?? null,
+          schema: tab.schema ?? null,
+          table: tab.table,
+          page: p,
+          page_size: size,
+          sort,
+          filter: filt,
+        });
+        setColumns(res.columns);
+        setRows(res.rows as RowData[]);
+        setPage(res.page);
+        setHasMore(res.has_more);
+      } catch (e) {
+        setError(String(e));
+        setRows([]);
+      } finally {
+        setLoading(false);
+      }
+    },
+    [tab],
+  );
+
+  const sortCols: SortCol[] = sorting.map((s) => ({
+    column: s.id,
+    desc: s.desc ?? false,
+  }));
+
+  useEffect(() => {
+    void fetchPage(1, allRows ? 0 : pageSize, sortCols, filter);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tab.key, filter, pageSize, allRows]);
+
+  const applySort = (next: SortingState) => {
+    setSorting(next);
+    const sc: SortCol[] = next.map((s) => ({ column: s.id, desc: s.desc ?? false }));
+    void fetchPage(1, allRows ? 0 : pageSize, sc, filter);
+  };
+
+  const goPage = (p: number) => {
+    void fetchPage(p, allRows ? 0 : pageSize, sortCols, filter);
+  };
+
+  // Sorting is server-side; core features only.
+  const baseFeatures = tableFeatures({});
+
+  const columnHelper = createColumnHelper<typeof baseFeatures, RowData>();
+  const cols = columnHelper.columns(
+    columns.map((c, idx) =>
+      columnHelper.accessor((row) => row[idx], {
+        id: c.name,
+        header: c.name,
+        cell: (info) => {
+          const cell = info.getValue();
+          return cellToDisplay(cell ?? null).text;
+        },
+      }),
+    ),
+  );
+
+  const table = useTable({
+    features: baseFeatures,
+    columns: cols,
+    data: rows,
+    getRowId: (_r, i) => String(i),
+  });
+
+  // Virtualizer for rows
+  const virtualizer = useVirtualizer({
+    count: rows.length,
+    getScrollElement: () => scrollRef.current,
+    estimateSize: () => 28,
+    overscan: 10,
+    getItemKey: (i) => String(i),
+  });
+
+  const headerGroups = table.getHeaderGroups();
+  const rowModel = table.getRowModel().rows;
+
+  const setPageSizeBoth = (v: number | null, isAll: boolean) => {
+    setAllRows(isAll);
+    if (v !== null) {
+      setPageSize(v);
+      setPageSizeInput(String(v));
+    }
+    setPage(1);
+    void fetchPage(1, isAll ? 0 : (v ?? pageSize), sortCols, filter);
+  };
+
+  return (
+    <div className="relative flex h-full flex-col">
+      {/* Toolbar */}
+      <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-zinc-800 bg-zinc-900/40 px-3 py-1.5 text-xs">
+        <span className="font-medium text-zinc-300">
+          {tab.connectionName}
+          {tab.schema ? ` / ${tab.schema}` : ""}
+          {` / ${tab.table}`}
+        </span>
+
+        {/* WHERE filter */}
+        <form
+          className="ml-3 flex items-center gap-1"
+          onSubmit={(e) => {
+            e.preventDefault();
+            setFilter(filterDraft.trim());
+            setPage(1);
+            void fetchPage(1, allRows ? 0 : pageSize, sortCols, filterDraft.trim());
+          }}
+        >
+          <span className="text-zinc-500">WHERE</span>
+          <input
+            className="w-56 rounded border border-zinc-700 bg-zinc-950 px-2 py-1 font-mono text-[11px] text-zinc-200 focus:border-emerald-600 focus:outline-none"
+            placeholder='e.g. status = "active"'
+            value={filterDraft}
+            onChange={(e) => setFilterDraft(e.target.value)}
+          />
+          <button
+            type="submit"
+            className="rounded border border-zinc-700 px-2 py-1 text-zinc-300 hover:bg-zinc-800"
+          >
+            Apply
+          </button>
+          {filter && (
+            <button
+              type="button"
+              className="rounded px-1.5 py-1 text-zinc-500 hover:text-zinc-200"
+              onClick={() => {
+                setFilter("");
+                setFilterDraft("");
+                void fetchPage(1, allRows ? 0 : pageSize, sortCols, "");
+              }}
+              title="Clear filter"
+            >
+              ×
+            </button>
+          )}
+        </form>
+
+        <div className="ml-auto flex items-center gap-1.5">
+          {/* Pagination */}
+          <button
+            className="rounded border border-zinc-700 px-2 py-1 disabled:opacity-40"
+            disabled={page <= 1 || loading}
+            onClick={() => goPage(page - 1)}
+          >
+            ← Prev
+          </button>
+          <span className="px-1 text-zinc-400">p{page}</span>
+          <button
+            className="rounded border border-zinc-700 px-2 py-1 disabled:opacity-40"
+            disabled={allRows || !hasMore || loading}
+            onClick={() => goPage(page + 1)}
+          >
+            Next →
+          </button>
+
+          <span className="mx-1 text-zinc-600">|</span>
+
+          {/* Page size presets */}
+          {PAGE_PRESETS.map((n) => (
+            <button
+              key={n}
+              className={`rounded px-2 py-1 ${
+                !allRows && pageSize === n
+                  ? "bg-emerald-800/60 text-emerald-200"
+                  : "border border-zinc-700 text-zinc-400 hover:bg-zinc-800"
+              }`}
+              onClick={() => setPageSizeBoth(n, false)}
+            >
+              {n}
+            </button>
+          ))}
+
+          {/* Free-form — no upper limit */}
+          <input
+            className="w-20 rounded border border-zinc-700 bg-zinc-950 px-2 py-1 text-right text-zinc-200 focus:border-emerald-600 focus:outline-none"
+            title="Page size — any positive integer, no max. 0 = all rows."
+            value={pageSizeInput}
+            onChange={(e) => setPageSizeInput(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") {
+                const n = parseInt(pageSizeInput, 10);
+                if (!isNaN(n) && n >= 0) setPageSizeBoth(n, n === 0);
+              }
+            }}
+          />
+          <button
+            className={`rounded px-2 py-1 ${
+              allRows
+                ? "bg-emerald-800/60 text-emerald-200"
+                : "border border-zinc-700 text-zinc-400 hover:bg-zinc-800"
+            }`}
+            title="Fetch all rows (no LIMIT)"
+            onClick={() => setPageSizeBoth(null, true)}
+          >
+            All Rows
+          </button>
+          <button
+            className="rounded border border-zinc-700 px-2 py-1 text-zinc-300 hover:bg-zinc-800"
+            onClick={() =>
+              void fetchPage(page, allRows ? 0 : pageSize, sortCols, filter)
+            }
+            title="Refresh"
+          >
+            ↻
+          </button>
+          <button
+            className="rounded border border-emerald-800 bg-emerald-900/40 px-2 py-1 text-emerald-300 hover:bg-emerald-900/70"
+            onClick={onBackup}
+          >
+            Backup…
+          </button>
+        </div>
+      </div>
+
+      {error && (
+        <div className="shrink-0 border-b border-red-900 bg-red-950/60 px-3 py-1.5 text-xs text-red-300">
+          {error}
+        </div>
+      )}
+
+      {/* Table */}
+      <div ref={scrollRef} className="relative min-h-0 flex-1 overflow-auto">
+        {loading && (
+          <div className="sticky top-0 z-10 bg-emerald-950/40 px-3 py-1 text-[11px] text-emerald-400">
+            Loading…
+          </div>
+        )}
+        {/* Header (sticky) */}
+        <div
+          className="sticky top-0 z-10 flex border-b border-zinc-700 bg-zinc-900 text-[11px] font-semibold text-zinc-400"
+          style={{ minWidth: columns.length * 140 }}
+        >
+          <div className="sticky left-0 z-20 flex h-8 w-14 shrink-0 items-center border-r border-zinc-800 bg-zinc-900 px-2">
+            #
+          </div>
+          {headerGroups[0]?.headers.map((header) => {
+            const col = columns.find((c) => c.name === header.id);
+            const sortState = sorting.find((s) => s.id === header.id);
+            return (
+              <div
+                key={header.id}
+                className="flex h-8 min-w-36 max-w-72 shrink-0 cursor-pointer items-center gap-1 border-r border-zinc-800 px-2 hover:bg-zinc-800/70"
+                style={{ width: 160 }}
+                onClick={() => {
+                  // cycle: none -> asc -> desc -> none
+                  const existing = sorting.find((s) => s.id === header.id);
+                  let next: SortingState;
+                  if (!existing) next = [{ id: header.id, desc: false }];
+                  else if (!existing.desc) next = [{ id: header.id, desc: true }];
+                  else next = [];
+                  applySort(next);
+                }}
+                title={col ? `${col.name} (${col.data_type})` : header.id}
+              >
+                <span className="truncate">{header.id}</span>
+                {col?.primary_key && (
+                  <span className="text-amber-500" title="Primary key">
+                    ⚷
+                  </span>
+                )}
+                {sortState && (
+                  <span className="text-emerald-400">{sortState.desc ? "↓" : "↑"}</span>
+                )}
+                {col && !col.nullable && (
+                  <span className="text-zinc-600" title="NOT NULL">
+                    *
+                  </span>
+                )}
+              </div>
+            );
+          })}
+        </div>
+
+        {/* Body */}
+        <div
+          className="relative"
+          style={{ height: virtualizer.getTotalSize(), minWidth: columns.length * 140 }}
+        >
+          {virtualizer.getVirtualItems().map((vi) => {
+            const row = rowModel[vi.index];
+            const rowNum = page && pageSize ? (page - 1) * (allRows ? rows.length : pageSize) + vi.index + 1 : vi.index + 1;
+            return (
+              <div
+                key={row.id}
+                data-index={vi.index}
+                ref={virtualizer.measureElement}
+                className="absolute top-0 left-0 flex w-full border-b border-zinc-900 text-[12px] hover:bg-zinc-800/40"
+                style={{ transform: `translateY(${vi.start}px)` }}
+              >
+                <div className="sticky left-0 z-10 flex h-7 w-14 shrink-0 items-center border-r border-zinc-800 bg-zinc-950 px-2 text-right text-zinc-600">
+                  {rowNum}
+                </div>
+                {row.getAllCells().map((cell, ci) => {
+                  const col = columns[ci];
+                  const raw = (row.original as RowData)[ci] ?? null;
+                  const disp = cellToDisplay(raw);
+                  return (
+                    <div
+                      key={cell.id}
+                      className={`flex h-7 min-w-36 max-w-72 shrink-0 cursor-pointer items-center gap-1.5 overflow-hidden border-r border-zinc-900 px-2 ${disp.cls}`}
+                      style={{ width: 160 }}
+                      onClick={() => col && setInspector({ col, cell: raw })}
+                      title={disp.text}
+                    >
+                      <span className="truncate">{disp.text}</span>
+                      {disp.badge && (
+                        <span className="shrink-0 rounded bg-zinc-800 px-1 text-[9px] text-zinc-500 uppercase">
+                          {disp.badge}
+                        </span>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            );
+          })}
+        </div>
+
+        {rows.length === 0 && !loading && (
+          <div className="p-6 text-center text-sm text-zinc-600">No rows</div>
+        )}
+      </div>
+
+      {/* Status bar */}
+      <div className="flex h-6 shrink-0 items-center gap-4 border-t border-zinc-800 bg-zinc-900 px-3 text-[11px] text-zinc-500">
+        <span>
+          {rows.length} row{rows.length === 1 ? "" : "s"}
+          {!allRows && pageSize > 0 && ` · page size ${pageSize}`}
+          {allRows && " · all rows"}
+        </span>
+        {hasMore && <span className="text-emerald-500">more pages available</span>}
+        {filter && <span className="truncate">filter: {filter}</span>}
+        <span className="ml-auto">click a cell to inspect</span>
+      </div>
+
+      {inspector && (
+        <CellInspector
+          column={inspector.col}
+          cell={inspector.cell}
+          onClose={() => setInspector(null)}
+        />
+      )}
+    </div>
+  );
+}

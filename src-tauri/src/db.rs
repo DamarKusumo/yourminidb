@@ -1,0 +1,678 @@
+use crate::state::*;
+use serde::Serialize;
+use serde_json::{json, Value};
+use sqlx::postgres::PgPoolOptions;
+use sqlx::sqlite::SqlitePoolOptions;
+use sqlx::Row;
+
+#[derive(Serialize, Clone, Debug)]
+pub struct ColumnMeta {
+    pub name: String,
+    pub data_type: String,
+    pub nullable: bool,
+    pub primary_key: bool,
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct TableMeta {
+    pub name: String,
+    pub schema: Option<String>,
+    pub kind: String,
+}
+
+#[derive(serde::Deserialize, Serialize, Clone, Debug)]
+pub struct SortCol {
+    pub column: String,
+    pub desc: bool,
+}
+
+#[derive(serde::Deserialize, Serialize, Clone, Debug)]
+pub struct QueryRequest {
+    pub connection_id: String,
+    pub database: Option<String>,
+    pub schema: Option<String>,
+    pub table: String,
+    /// 1-based page index
+    pub page: u64,
+    /// None or 0 = fetch all rows (no LIMIT)
+    pub page_size: Option<u64>,
+    #[serde(default)]
+    pub sort: Vec<SortCol>,
+    /// Optional WHERE fragment (leading WHERE optional)
+    #[serde(default)]
+    pub filter: String,
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct QueryResult {
+    pub columns: Vec<ColumnMeta>,
+    pub rows: Vec<Vec<Value>>,
+    pub page: u64,
+    pub page_size: Option<u64>,
+    pub has_more: bool,
+}
+
+pub async fn build_pool(cfg: &ConnectionConfig) -> Result<DbPool, String> {
+    match cfg.db_type.as_str() {
+        "postgres" => {
+            let url = pg_url(cfg);
+            let pool = PgPoolOptions::new()
+                .max_connections(5)
+                .acquire_timeout(std::time::Duration::from_secs(10))
+                .connect(&url)
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(DbPool::Postgres(pool))
+        }
+        "mysql" => {
+            let url = mysql_url(cfg);
+            let pool = sqlx::mysql::MySqlPoolOptions::new()
+                .max_connections(5)
+                .acquire_timeout(std::time::Duration::from_secs(10))
+                .connect(&url)
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(DbPool::MySql(pool))
+        }
+        "sqlite" => {
+            if cfg.path.is_empty() {
+                return Err("SQLite path is required".into());
+            }
+            let opts = sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(&cfg.path)
+                .create_if_missing(true);
+            let pool = SqlitePoolOptions::new()
+                .max_connections(5)
+                .connect_with(opts)
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(DbPool::Sqlite(pool))
+        }
+        other => Err(format!("Unsupported database type: {other}")),
+    }
+}
+
+fn pg_url(cfg: &ConnectionConfig) -> String {
+    let pw = cfg.password.clone().unwrap_or_default();
+    let user = percent_encode(&cfg.username);
+    let enc = percent_encode(&pw);
+    let db = if cfg.database.is_empty() {
+        cfg.username.clone()
+    } else {
+        cfg.database.clone()
+    };
+    let host = if cfg.host.is_empty() { "localhost" } else { &cfg.host };
+    let port = cfg.port.unwrap_or(5432);
+    let mut url = format!("postgres://{user}:{enc}@{host}:{port}/{db}");
+    if !cfg.ssl_mode.is_empty() {
+        url.push_str(&format!("?sslmode={}", cfg.ssl_mode));
+    }
+    url
+}
+
+fn mysql_url(cfg: &ConnectionConfig) -> String {
+    let pw = cfg.password.clone().unwrap_or_default();
+    let user = percent_encode(&cfg.username);
+    let enc = percent_encode(&pw);
+    let host = if cfg.host.is_empty() { "localhost" } else { &cfg.host };
+    let port = cfg.port.unwrap_or(3306);
+    if cfg.database.is_empty() {
+        format!("mysql://{user}:{enc}@{host}:{port}")
+    } else {
+        format!("mysql://{user}:{enc}@{host}:{port}/{}", cfg.database)
+    }
+}
+
+fn percent_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+pub async fn list_databases(pool: &DbPool) -> Result<Vec<String>, String> {
+    match pool {
+        DbPool::Postgres(p) => {
+            let rows = sqlx::query(
+                "SELECT datname FROM pg_database WHERE datistemplate = false ORDER BY datname",
+            )
+            .fetch_all(p)
+            .await
+            .map_err(|e| e.to_string())?;
+            Ok(rows.iter().map(|r| r.get::<String, _>("datname")).collect())
+        }
+        DbPool::MySql(p) => {
+            let rows = sqlx::query("SHOW DATABASES")
+                .fetch_all(p)
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(rows
+                .iter()
+                .map(|r| r.get::<String, _>(0))
+                .filter(|d| {
+                    !matches!(
+                        d.as_str(),
+                        "information_schema" | "mysql" | "performance_schema" | "sys"
+                    )
+                })
+                .collect())
+        }
+        DbPool::Sqlite(_) => Ok(vec!["main".into()]),
+    }
+}
+
+pub async fn list_schemas(pool: &DbPool, database: Option<&str>) -> Result<Vec<String>, String> {
+    match pool {
+        DbPool::Postgres(p) => {
+            let rows = sqlx::query(
+                "SELECT schema_name FROM information_schema.schemata \
+                 WHERE schema_name NOT IN ('pg_catalog','information_schema') \
+                 ORDER BY schema_name",
+            )
+            .fetch_all(p)
+            .await
+            .map_err(|e| e.to_string())?;
+            Ok(rows
+                .iter()
+                .map(|r| r.get::<String, _>("schema_name"))
+                .collect())
+        }
+        DbPool::MySql(_) => {
+            let _ = database;
+            list_databases(pool).await
+        }
+        DbPool::Sqlite(_) => Ok(vec!["main".into()]),
+    }
+}
+
+pub async fn list_tables(
+    pool: &DbPool,
+    database: Option<&str>,
+    schema: Option<&str>,
+) -> Result<Vec<TableMeta>, String> {
+    match pool {
+        DbPool::Postgres(p) => {
+            let schema = schema.unwrap_or("public");
+            let rows = sqlx::query(
+                "SELECT tablename AS name, 'table' AS kind FROM pg_tables \
+                 WHERE schemaname = $1 \
+                 UNION ALL \
+                 SELECT viewname AS name, 'view' AS kind FROM pg_views \
+                 WHERE schemaname = $1 \
+                 ORDER BY name",
+            )
+            .bind(schema)
+            .fetch_all(p)
+            .await
+            .map_err(|e| e.to_string())?;
+            Ok(rows
+                .iter()
+                .map(|r| TableMeta {
+                    name: r.get("name"),
+                    schema: Some(schema.to_string()),
+                    kind: r.get("kind"),
+                })
+                .collect())
+        }
+        DbPool::MySql(p) => {
+            let db = database.filter(|d| !d.is_empty());
+            let rows = if let Some(db) = db {
+                sqlx::query(
+                    "SELECT table_name AS name, table_type AS kind \
+                     FROM information_schema.tables WHERE table_schema = ? \
+                     ORDER BY table_name",
+                )
+                .bind(db)
+                .fetch_all(p)
+                .await
+                .map_err(|e| e.to_string())?
+            } else {
+                sqlx::query(
+                    "SELECT table_name AS name, table_type AS kind \
+                     FROM information_schema.tables \
+                     WHERE table_schema = DATABASE() ORDER BY table_name",
+                )
+                .fetch_all(p)
+                .await
+                .map_err(|e| e.to_string())?
+            };
+            Ok(rows
+                .iter()
+                .map(|r| {
+                    let kind_raw: String = r.get("kind");
+                    let kind = if kind_raw.to_uppercase().contains("VIEW") {
+                        "view"
+                    } else {
+                        "table"
+                    };
+                    TableMeta {
+                        name: r.get("name"),
+                        schema: db.map(|d| d.to_string()),
+                        kind: kind.into(),
+                    }
+                })
+                .collect())
+        }
+        DbPool::Sqlite(p) => {
+            let rows = sqlx::query(
+                "SELECT name, type FROM sqlite_master \
+                 WHERE type IN ('table','view') AND name NOT LIKE 'sqlite_%' \
+                 ORDER BY name",
+            )
+            .fetch_all(p)
+            .await
+            .map_err(|e| e.to_string())?;
+            Ok(rows
+                .iter()
+                .map(|r| TableMeta {
+                    name: r.get("name"),
+                    schema: Some("main".into()),
+                    kind: r.get("type"),
+                })
+                .collect())
+        }
+    }
+}
+
+pub async fn get_table_metadata(
+    pool: &DbPool,
+    database: Option<&str>,
+    schema: Option<&str>,
+    table: &str,
+) -> Result<Vec<ColumnMeta>, String> {
+    match pool {
+        DbPool::Postgres(p) => {
+            let schema = schema.unwrap_or("public");
+            let rows = sqlx::query(
+                "SELECT c.column_name, c.data_type, c.is_nullable, \
+                        (pk.column_name IS NOT NULL) AS is_pk \
+                 FROM information_schema.columns c \
+                 LEFT JOIN ( \
+                    SELECT kcu.column_name \
+                    FROM information_schema.table_constraints tc \
+                    JOIN information_schema.key_column_usage kcu \
+                      ON tc.constraint_name = kcu.constraint_name \
+                     AND tc.table_schema = kcu.table_schema \
+                    WHERE tc.constraint_type = 'PRIMARY KEY' \
+                      AND tc.table_schema = $1 AND tc.table_name = $2 \
+                 ) pk ON pk.column_name = c.column_name \
+                 WHERE c.table_schema = $1 AND c.table_name = $2 \
+                 ORDER BY c.ordinal_position",
+            )
+            .bind(schema)
+            .bind(table)
+            .fetch_all(p)
+            .await
+            .map_err(|e| e.to_string())?;
+            Ok(rows
+                .iter()
+                .map(|r| ColumnMeta {
+                    name: r.get("column_name"),
+                    data_type: r.get("data_type"),
+                    nullable: r.get::<String, _>("is_nullable").eq_ignore_ascii_case("YES"),
+                    primary_key: r.get("is_pk"),
+                })
+                .collect())
+        }
+        DbPool::MySql(p) => {
+            let db = database.filter(|d| !d.is_empty());
+            let rows = if let Some(db) = db {
+                sqlx::query(
+                    "SELECT column_name, data_type, is_nullable, column_key \
+                     FROM information_schema.columns \
+                     WHERE table_schema = ? AND table_name = ? \
+                     ORDER BY ordinal_position",
+                )
+                .bind(db)
+                .bind(table)
+                .fetch_all(p)
+                .await
+                .map_err(|e| e.to_string())?
+            } else {
+                sqlx::query(
+                    "SELECT column_name, data_type, is_nullable, column_key \
+                     FROM information_schema.columns \
+                     WHERE table_schema = DATABASE() AND table_name = ? \
+                     ORDER BY ordinal_position",
+                )
+                .bind(table)
+                .fetch_all(p)
+                .await
+                .map_err(|e| e.to_string())?
+            };
+            Ok(rows
+                .iter()
+                .map(|r| ColumnMeta {
+                    name: r.get("column_name"),
+                    data_type: r.get("data_type"),
+                    nullable: r.get::<String, _>("is_nullable").eq_ignore_ascii_case("YES"),
+                    primary_key: r.get::<String, _>("column_key") == "PRI",
+                })
+                .collect())
+        }
+        DbPool::Sqlite(p) => {
+            let q = quote_ident(table, Dialect::Sqlite);
+            let rows = sqlx::query(&format!("PRAGMA table_info({q})"))
+                .fetch_all(p)
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(rows
+                .iter()
+                .map(|r| ColumnMeta {
+                    name: r.get("name"),
+                    data_type: r.get::<String, _>("type").to_uppercase(),
+                    nullable: r.get::<i64, _>("notnull") == 0,
+                    primary_key: r.get::<i64, _>("pk") > 0,
+                })
+                .collect())
+        }
+    }
+}
+
+/// Build SELECT statement. Returns (sql, fetch_limit) where fetch_limit is
+/// page_size+1 when paginating (to probe has_more), or None for all rows.
+fn build_select(req: &QueryRequest, d: Dialect) -> Result<(String, Option<u64>), String> {
+    if req.table.is_empty() {
+        return Err("Table name is required".into());
+    }
+    if req.filter.contains(';') {
+        return Err("Filter must not contain semicolons".into());
+    }
+
+    let schema_part = match (d, req.schema.as_deref().filter(|s| !s.is_empty())) {
+        (Dialect::Postgres, Some(s)) => format!("{}.", quote_ident(s, d)),
+        (Dialect::MySql, _) => match req.database.as_deref().filter(|x| !x.is_empty()) {
+            Some(db) => format!("{}.", quote_ident(db, d)),
+            None => String::new(),
+        },
+        _ => String::new(),
+    };
+    let table_ref = format!("{schema_part}{}", quote_ident(&req.table, d));
+    let mut sql = format!("SELECT * FROM {table_ref}");
+
+    let filter = req.filter.trim();
+    if !filter.is_empty() {
+        let where_sql = if filter.len() >= 5 && filter[..5].eq_ignore_ascii_case("WHERE") {
+            filter.to_string()
+        } else {
+            format!("WHERE {filter}")
+        };
+        sql.push(' ');
+        sql.push_str(&where_sql);
+    }
+
+    if !req.sort.is_empty() {
+        let mut parts = Vec::new();
+        for s in &req.sort {
+            if s.column.is_empty() || s.column.contains(';') {
+                return Err("Invalid sort column".into());
+            }
+            parts.push(format!(
+                "{} {}",
+                quote_ident(&s.column, d),
+                if s.desc { "DESC" } else { "ASC" }
+            ));
+        }
+        sql.push_str(" ORDER BY ");
+        sql.push_str(&parts.join(", "));
+    }
+
+    let page_size = req.page_size.unwrap_or(0);
+    if page_size == 0 {
+        return Ok((sql, None));
+    }
+    Ok((sql, Some(page_size + 1)))
+}
+
+pub async fn query_data(pool: &DbPool, req: &QueryRequest) -> Result<QueryResult, String> {
+    let d = pool.dialect();
+    let (sql, fetch_limit) = build_select(req, d)?;
+    let page = req.page.max(1);
+    let page_size = req.page_size.unwrap_or(0);
+
+    let mut columns =
+        get_table_metadata(pool, req.database.as_deref(), req.schema.as_deref(), &req.table)
+            .await?;
+
+    let q = match fetch_limit {
+        Some(n) => {
+            let offset = (page - 1) * page_size;
+            format!("{sql} LIMIT {n} OFFSET {offset}")
+        }
+        None => sql.clone(),
+    };
+
+    // Fetch + decode per driver; probe has_more via page_size+1 trick.
+    let (decoded, raw_len): (Vec<Vec<Value>>, usize) = match pool {
+        DbPool::Postgres(p) => {
+            let raw = sqlx::query(&q).fetch_all(p).await.map_err(|e| e.to_string())?;
+            let n = raw.len();
+            if columns.is_empty() && n > 0 {
+                columns = cols_from_row(raw[0].columns());
+            }
+            let cut = if fetch_limit.is_some() && n as u64 > page_size {
+                page_size as usize
+            } else {
+                n
+            };
+            let rows = raw[..cut]
+                .iter()
+                .map(|r| {
+                    (0..columns.len())
+                        .map(|i| {
+                            let hint = columns.get(i).map(|c| c.data_type.as_str()).unwrap_or("");
+                            decode_pg(r, i, hint)
+                        })
+                        .collect()
+                })
+                .collect();
+            (rows, n)
+        }
+        DbPool::MySql(p) => {
+            let raw = sqlx::query(&q).fetch_all(p).await.map_err(|e| e.to_string())?;
+            let n = raw.len();
+            if columns.is_empty() && n > 0 {
+                columns = cols_from_row(raw[0].columns());
+            }
+            let cut = if fetch_limit.is_some() && n as u64 > page_size {
+                page_size as usize
+            } else {
+                n
+            };
+            let rows = raw[..cut]
+                .iter()
+                .map(|r| {
+                    (0..columns.len())
+                        .map(|i| {
+                            let hint = columns.get(i).map(|c| c.data_type.as_str()).unwrap_or("");
+                            decode_my(r, i, hint)
+                        })
+                        .collect()
+                })
+                .collect();
+            (rows, n)
+        }
+        DbPool::Sqlite(p) => {
+            let raw = sqlx::query(&q).fetch_all(p).await.map_err(|e| e.to_string())?;
+            let n = raw.len();
+            if columns.is_empty() && n > 0 {
+                columns = cols_from_row(raw[0].columns());
+            }
+            let cut = if fetch_limit.is_some() && n as u64 > page_size {
+                page_size as usize
+            } else {
+                n
+            };
+            let rows = raw[..cut]
+                .iter()
+                .map(|r| {
+                    (0..columns.len())
+                        .map(|i| {
+                            let hint = columns.get(i).map(|c| c.data_type.as_str()).unwrap_or("");
+                            decode_sl(r, i, hint)
+                        })
+                        .collect()
+                })
+                .collect();
+            (rows, n)
+        }
+    };
+
+    let has_more = fetch_limit.is_some() && (raw_len as u64) > page_size;
+
+    Ok(QueryResult {
+        columns,
+        rows: decoded,
+        page,
+        page_size: if page_size > 0 { Some(page_size) } else { None },
+        has_more,
+    })
+}
+
+fn cols_from_row(cols: &[impl sqlx::Column]) -> Vec<ColumnMeta> {
+    cols.iter()
+        .map(|c| ColumnMeta {
+            name: c.name().to_string(),
+            data_type: String::new(),
+            nullable: true,
+            primary_key: false,
+        })
+        .collect()
+}
+
+fn hex_preview(bytes: &[u8]) -> Value {
+    const MAX: usize = 48;
+    let take = bytes.len().min(MAX);
+    let mut s = String::with_capacity(take * 3);
+    for (i, b) in bytes.iter().take(take).enumerate() {
+        if i > 0 {
+            s.push(' ');
+        }
+        s.push_str(&format!("{b:02X}"));
+    }
+    if bytes.len() > MAX {
+        s.push_str(" …");
+    }
+    json!({ "kind": "bytes", "v": s, "len": bytes.len() })
+}
+
+fn text_cell(s: String) -> Value {
+    json!({ "kind": "text", "v": s })
+}
+
+fn temporal_cell(s: String) -> Value {
+    json!({ "kind": "temporal", "v": s })
+}
+
+// Monomorphic per-driver decode: sqlx `Row` alone doesn't carry Decode bounds.
+macro_rules! decode_impl {
+    ($fname:ident, $rowty:ty) => {
+        fn $fname(row: &$rowty, idx: usize, type_hint: &str) -> Value {
+            let tn = type_hint.to_uppercase();
+
+            if matches!(row.try_get::<Option<String>, _>(idx), Ok(None)) {
+                return Value::Null;
+            }
+
+            if tn.contains("BOOL") {
+                if let Ok(Some(v)) = row.try_get::<Option<bool>, _>(idx) {
+                    return json!(v);
+                }
+            }
+            if tn.contains("INT") || tn.contains("SERIAL") {
+                if let Ok(Some(v)) = row.try_get::<Option<i64>, _>(idx) {
+                    return json!(v.to_string());
+                }
+                if let Ok(Some(v)) = row.try_get::<Option<i32>, _>(idx) {
+                    return json!(v.to_string());
+                }
+            }
+            if tn.contains("FLOAT") || tn.contains("DOUBLE") || tn.contains("REAL") {
+                if let Ok(Some(v)) = row.try_get::<Option<f64>, _>(idx) {
+                    return json!(v);
+                }
+            }
+            if tn.contains("NUMERIC") || tn.contains("DECIMAL") {
+                if let Ok(Some(v)) = row.try_get::<Option<String>, _>(idx) {
+                    return json!({ "kind": "decimal", "v": v });
+                }
+                if let Ok(Some(v)) = row.try_get::<Option<f64>, _>(idx) {
+                    return json!({ "kind": "decimal", "v": v.to_string() });
+                }
+            }
+            if tn.contains("JSON") {
+                if let Ok(Some(v)) = row.try_get::<Option<serde_json::Value>, _>(idx) {
+                    return json!({ "kind": "json", "v": v });
+                }
+                if let Ok(Some(v)) = row.try_get::<Option<String>, _>(idx) {
+                    return match serde_json::from_str::<Value>(&v) {
+                        Ok(parsed) => json!({ "kind": "json", "v": parsed }),
+                        Err(_) => text_cell(v),
+                    };
+                }
+            }
+            if tn.contains("BYTEA")
+                || tn.contains("BLOB")
+                || tn.contains("BINARY")
+                || tn.contains("VARBINARY")
+            {
+                if let Ok(Some(v)) = row.try_get::<Option<Vec<u8>>, _>(idx) {
+                    return hex_preview(&v);
+                }
+            }
+            if tn.contains("UUID") {
+                if let Ok(Some(v)) = row.try_get::<Option<uuid::Uuid>, _>(idx) {
+                    return json!({ "kind": "uuid", "v": v.to_string() });
+                }
+                if let Ok(Some(v)) = row.try_get::<Option<String>, _>(idx) {
+                    return json!({ "kind": "uuid", "v": v });
+                }
+            }
+            if tn.contains("DATE") || tn.contains("TIME") {
+                if let Ok(Some(v)) = row.try_get::<Option<chrono::NaiveDateTime>, _>(idx) {
+                    return temporal_cell(v.format("%Y-%m-%d %H:%M:%S%.f").to_string());
+                }
+                if let Ok(Some(v)) = row.try_get::<Option<chrono::NaiveDate>, _>(idx) {
+                    return temporal_cell(v.to_string());
+                }
+                if let Ok(Some(v)) = row.try_get::<Option<chrono::DateTime<chrono::Utc>>, _>(idx) {
+                    return temporal_cell(v.to_rfc3339());
+                }
+                if let Ok(Some(v)) = row.try_get::<Option<String>, _>(idx) {
+                    return temporal_cell(v);
+                }
+            }
+
+            if let Ok(Some(v)) = row.try_get::<Option<String>, _>(idx) {
+                return text_cell(v);
+            }
+            if let Ok(Some(v)) = row.try_get::<Option<i64>, _>(idx) {
+                return json!(v.to_string());
+            }
+            if let Ok(Some(v)) = row.try_get::<Option<f64>, _>(idx) {
+                return json!(v);
+            }
+            if let Ok(Some(v)) = row.try_get::<Option<bool>, _>(idx) {
+                return json!(v);
+            }
+            if let Ok(Some(v)) = row.try_get::<Option<Vec<u8>>, _>(idx) {
+                return hex_preview(&v);
+            }
+            if let Ok(Some(v)) = row.try_get::<Option<serde_json::Value>, _>(idx) {
+                return v;
+            }
+
+            json!({ "kind": "unknown", "v": format!("<{type_hint}>") })
+        }
+    };
+}
+
+decode_impl!(decode_pg, sqlx::postgres::PgRow);
+decode_impl!(decode_my, sqlx::mysql::MySqlRow);
+decode_impl!(decode_sl, sqlx::sqlite::SqliteRow);
