@@ -1,6 +1,14 @@
 import { useState } from "react";
 import { api } from "../api";
 import type { OpenTab, SavedConnection, SchemaMeta, TableMeta } from "../types";
+import ContextMenu, { type MenuItem } from "./ContextMenu";
+
+export interface BackupRequest {
+  tab: OpenTab;
+  mode: "backup" | "restore";
+  presetSchemas?: string[];
+  presetTables?: string[];
+}
 
 interface Props {
   connections: SavedConnection[];
@@ -11,7 +19,7 @@ interface Props {
   onRefresh: () => Promise<void>;
   onEdit: (c: SavedConnection) => void;
   onDelete: (id: string) => Promise<void>;
-  onBackup: (tab: OpenTab) => void;
+  onBackup: (req: BackupRequest) => void;
 }
 
 interface TreeState {
@@ -32,7 +40,7 @@ export default function Sidebar({
 }: Props) {
   const [tree, setTree] = useState<TreeState>({ expanded: new Set(), nodes: {} });
   const [busy, setBusy] = useState<string | null>(null);
-  const [menu, setMenu] = useState<{ x: number; y: number; conn: SavedConnection } | null>(
+  const [menu, setMenu] = useState<{ x: number; y: number; items: MenuItem[] } | null>(
     null,
   );
 
@@ -82,19 +90,39 @@ export default function Sidebar({
     database: string | undefined,
     schema: string | undefined,
     table: string,
+    mode: "backup" | "restore",
   ) => {
     const sc =
       schema ?? (conn.db_type === "postgres" ? "public" : conn.db_type === "sqlite" ? "main" : undefined);
     onBackup({
-      key: `${conn.id}::${database ?? ""}::${sc ?? ""}::${table}`,
-      connectionId: conn.id,
-      connectionName: conn.name,
-      database: database ?? (conn.database || undefined),
-      schema: sc,
-      table,
-      level: "table",
+      tab: {
+        key: `${conn.id}::${database ?? ""}::${sc ?? ""}::${table}`,
+        connectionId: conn.id,
+        connectionName: conn.name,
+        database: database ?? (conn.database || undefined),
+        schema: sc,
+        table,
+        level: "table",
+      },
+      mode,
+      presetTables: [table],
+      presetSchemas: sc ? [sc] : undefined,
     });
   };
+
+  const openMenu = (e: React.MouseEvent, items: MenuItem[]) => {
+    e.preventDefault();
+    setMenu({ x: e.clientX, y: e.clientY, items });
+  };
+
+  const connBackupTab = (conn: SavedConnection): OpenTab => ({
+    key: `db:${conn.id}::${conn.database}`,
+    connectionId: conn.id,
+    connectionName: conn.name,
+    database: conn.database || undefined,
+    table: "",
+    level: "database",
+  });
 
   return (
     <aside className="flex w-64 shrink-0 flex-col border-r border-zinc-800 bg-zinc-900/50">
@@ -122,6 +150,7 @@ export default function Sidebar({
             tree={tree}
             busy={busy}
             onToggle={toggle}
+            onReload={load}
             onConnectToggle={async () => {
               try {
                 if (connectedIds.has(conn.id)) await api.disconnect(conn.id);
@@ -134,44 +163,36 @@ export default function Sidebar({
             onOpenTable={openTable}
             onOpenDatabase={onOpenDatabase}
             onOpenSchema={onOpenSchema}
-            onBackup={backupTable}
-            onContextMenu={(e) => {
-              e.preventDefault();
-              setMenu({ x: e.clientX, y: e.clientY, conn });
-            }}
+            onBackup={onBackup}
+            onBackupTable={backupTable}
+            onMenu={openMenu}
+            onContextMenu={(e) =>
+              openMenu(e, [
+                { label: "Edit", onClick: () => onEdit(conn) },
+                {
+                  label: "Delete",
+                  danger: true,
+                  onClick: () => {
+                    if (confirm(`Delete connection “${conn.name}”?`)) void onDelete(conn.id);
+                  },
+                },
+                { label: "Refresh", onClick: () => void onRefresh() },
+                {
+                  label: "Backup…",
+                  onClick: () => onBackup({ tab: connBackupTab(conn), mode: "backup" }),
+                },
+                {
+                  label: "Restore…",
+                  onClick: () => onBackup({ tab: connBackupTab(conn), mode: "restore" }),
+                },
+              ])
+            }
           />
         ))}
       </div>
 
       {menu && (
-        <>
-          <div className="fixed inset-0 z-40" onClick={() => setMenu(null)} />
-          <div
-            className="fixed z-50 min-w-36 rounded border border-zinc-700 bg-zinc-900 py-1 text-xs shadow-xl"
-            style={{ left: menu.x, top: menu.y }}
-          >
-            <button
-              className="block w-full px-3 py-1.5 text-left hover:bg-zinc-800"
-              onClick={() => {
-                onEdit(menu.conn);
-                setMenu(null);
-              }}
-            >
-              Edit connection
-            </button>
-            <button
-              className="block w-full px-3 py-1.5 text-left text-red-400 hover:bg-zinc-800"
-              onClick={async () => {
-                if (confirm(`Delete connection “${menu.conn.name}”?`)) {
-                  await onDelete(menu.conn.id);
-                }
-                setMenu(null);
-              }}
-            >
-              Delete connection
-            </button>
-          </div>
-        </>
+        <ContextMenu x={menu.x} y={menu.y} items={menu.items} onClose={() => setMenu(null)} />
       )}
     </aside>
   );
@@ -183,11 +204,14 @@ function ConnectionNode({
   tree,
   busy,
   onToggle,
+  onReload,
   onConnectToggle,
   onOpenTable,
   onOpenDatabase,
   onOpenSchema,
   onBackup,
+  onBackupTable,
+  onMenu,
   onContextMenu,
 }: {
   conn: SavedConnection;
@@ -195,6 +219,7 @@ function ConnectionNode({
   tree: TreeState;
   busy: string | null;
   onToggle: (key: string, fetcher: () => Promise<unknown>) => Promise<void>;
+  onReload: (key: string, fetcher: () => Promise<unknown>) => void;
   onConnectToggle: () => Promise<void>;
   onOpenTable: (
     conn: SavedConnection,
@@ -204,12 +229,15 @@ function ConnectionNode({
   ) => void;
   onOpenDatabase: (conn: SavedConnection, database: string) => void;
   onOpenSchema: (conn: SavedConnection, database: string, schema: string) => void;
-  onBackup: (
+  onBackup: (req: BackupRequest) => void;
+  onBackupTable: (
     conn: SavedConnection,
     db: string | undefined,
     sc: string | undefined,
     table: string,
+    mode: "backup" | "restore",
   ) => void;
+  onMenu: (e: React.MouseEvent, items: MenuItem[]) => void;
   onContextMenu: (e: React.MouseEvent) => void;
 }) {
   const dbKey = `dbs:${conn.id}`;
@@ -249,10 +277,13 @@ function ConnectionNode({
                 tree={tree}
                 busy={busy}
                 onToggle={onToggle}
+                onReload={onReload}
                 onOpenTable={onOpenTable}
                 onOpenDatabase={onOpenDatabase}
                 onOpenSchema={onOpenSchema}
                 onBackup={onBackup}
+                onBackupTable={onBackupTable}
+                onMenu={onMenu}
               />
             ))}
         </div>
@@ -267,16 +298,20 @@ function DatabaseNode({
   tree,
   busy,
   onToggle,
+  onReload,
   onOpenTable,
   onOpenDatabase,
   onOpenSchema,
   onBackup,
+  onBackupTable,
+  onMenu,
 }: {
   conn: SavedConnection;
   db: string;
   tree: TreeState;
   busy: string | null;
   onToggle: (key: string, fetcher: () => Promise<unknown>) => Promise<void>;
+  onReload: (key: string, fetcher: () => Promise<unknown>) => void;
   onOpenTable: (
     conn: SavedConnection,
     db: string | undefined,
@@ -285,12 +320,15 @@ function DatabaseNode({
   ) => void;
   onOpenDatabase: (conn: SavedConnection, database: string) => void;
   onOpenSchema: (conn: SavedConnection, database: string, schema: string) => void;
-  onBackup: (
+  onBackup: (req: BackupRequest) => void;
+  onBackupTable: (
     conn: SavedConnection,
     db: string | undefined,
     sc: string | undefined,
     table: string,
+    mode: "backup" | "restore",
   ) => void;
+  onMenu: (e: React.MouseEvent, items: MenuItem[]) => void;
 }) {
   // PG: expand to schemas; MySQL/SQLite: expand to tables
   const branchKey = `br:${conn.id}:${db}`;
@@ -315,6 +353,30 @@ function DatabaseNode({
           )
         }
         onDoubleClick={() => onOpenDatabase(conn, db)}
+        onContextMenu={(e) => {
+          const tab: OpenTab = {
+            key: `db:${conn.id}::${db}`,
+            connectionId: conn.id,
+            connectionName: conn.name,
+            database: db,
+            table: "",
+            level: "database",
+          };
+          onMenu(e, [
+            {
+              label: "Refresh",
+              onClick: () =>
+                onReload(
+                  branchKey,
+                  isPg
+                    ? () => api.listSchemas(conn.id, db)
+                    : () => api.listTables(conn.id, db),
+                ),
+            },
+            { label: "Backup…", onClick: () => onBackup({ tab, mode: "backup" }) },
+            { label: "Restore…", onClick: () => onBackup({ tab, mode: "restore" }) },
+          ]);
+        }}
       />
       {open &&
         (items ?? []).map((item) => {
@@ -329,9 +391,12 @@ function DatabaseNode({
                 tree={tree}
                 busy={busy}
                 onToggle={onToggle}
+                onReload={onReload}
                 onOpenTable={onOpenTable}
                 onOpenSchema={onOpenSchema}
                 onBackup={onBackup}
+                onBackupTable={onBackupTable}
+                onMenu={onMenu}
               />
             );
           }
@@ -345,7 +410,8 @@ function DatabaseNode({
               table={t}
               depth={3}
               onOpenTable={onOpenTable}
-              onBackup={onBackup}
+              onBackupTable={onBackupTable}
+              onMenu={onMenu}
             />
           );
         })}
@@ -360,9 +426,12 @@ function SchemaNode({
   tree,
   busy,
   onToggle,
+  onReload,
   onOpenTable,
   onOpenSchema,
   onBackup,
+  onBackupTable,
+  onMenu,
 }: {
   conn: SavedConnection;
   db: string;
@@ -370,6 +439,7 @@ function SchemaNode({
   tree: TreeState;
   busy: string | null;
   onToggle: (key: string, fetcher: () => Promise<unknown>) => Promise<void>;
+  onReload: (key: string, fetcher: () => Promise<unknown>) => void;
   onOpenTable: (
     conn: SavedConnection,
     db: string | undefined,
@@ -377,12 +447,15 @@ function SchemaNode({
     table: string,
   ) => void;
   onOpenSchema: (conn: SavedConnection, database: string, schema: string) => void;
-  onBackup: (
+  onBackup: (req: BackupRequest) => void;
+  onBackupTable: (
     conn: SavedConnection,
     db: string | undefined,
     sc: string | undefined,
     table: string,
+    mode: "backup" | "restore",
   ) => void;
+  onMenu: (e: React.MouseEvent, items: MenuItem[]) => void;
 }) {
   const key = `tb:${conn.id}:${db}:${schema}`;
   const open = tree.expanded.has(key);
@@ -398,6 +471,31 @@ function SchemaNode({
         kind="schema"
         onClick={() => void onToggle(key, () => api.listTables(conn.id, db, schema))}
         onDoubleClick={() => onOpenSchema(conn, db, schema)}
+        onContextMenu={(e) => {
+          const tab: OpenTab = {
+            key: `sc:${conn.id}::${db}::${schema}`,
+            connectionId: conn.id,
+            connectionName: conn.name,
+            database: db,
+            schema,
+            table: "",
+            level: "schema",
+          };
+          onMenu(e, [
+            {
+              label: "Refresh",
+              onClick: () => onReload(key, () => api.listTables(conn.id, db, schema)),
+            },
+            {
+              label: "Backup…",
+              onClick: () => onBackup({ tab, mode: "backup", presetSchemas: [schema] }),
+            },
+            {
+              label: "Restore…",
+              onClick: () => onBackup({ tab, mode: "restore", presetSchemas: [schema] }),
+            },
+          ]);
+        }}
       />
       {open &&
         tables.map((t) => (
@@ -409,7 +507,8 @@ function SchemaNode({
             table={t}
             depth={4}
             onOpenTable={onOpenTable}
-            onBackup={onBackup}
+            onBackupTable={onBackupTable}
+            onMenu={onMenu}
           />
         ))}
     </div>
@@ -423,7 +522,8 @@ function TableLeaf({
   table,
   depth,
   onOpenTable,
-  onBackup,
+  onBackupTable,
+  onMenu,
 }: {
   conn: SavedConnection;
   db: string | undefined;
@@ -436,18 +536,33 @@ function TableLeaf({
     sc: string | undefined,
     table: string,
   ) => void;
-  onBackup: (
+  onBackupTable: (
     conn: SavedConnection,
     db: string | undefined,
     sc: string | undefined,
     table: string,
+    mode: "backup" | "restore",
   ) => void;
+  onMenu: (e: React.MouseEvent, items: MenuItem[]) => void;
 }) {
   return (
     <div
       className="group flex cursor-pointer items-center gap-1.5 rounded px-2 py-1 hover:bg-zinc-800/60"
       style={{ paddingLeft: 8 + depth * 12 }}
       onClick={() => onOpenTable(conn, db, schema, table.name)}
+      onContextMenu={(e) =>
+        onMenu(e, [
+          { label: "Open", onClick: () => onOpenTable(conn, db, schema, table.name) },
+          {
+            label: "Backup…",
+            onClick: () => onBackupTable(conn, db, schema, table.name, "backup"),
+          },
+          {
+            label: "Restore…",
+            onClick: () => onBackupTable(conn, db, schema, table.name, "restore"),
+          },
+        ])
+      }
       title="Click to open"
     >
       <span className="text-[10px] text-zinc-600">▤</span>
@@ -458,7 +573,7 @@ function TableLeaf({
         title="Backup this table"
         onClick={(e) => {
           e.stopPropagation();
-          onBackup(conn, db, schema, table.name);
+          onBackupTable(conn, db, schema, table.name, "backup");
         }}
       >
         ⬇
@@ -475,6 +590,7 @@ function Branch({
   kind,
   onClick,
   onDoubleClick,
+  onContextMenu,
 }: {
   label: string;
   open: boolean;
@@ -483,6 +599,7 @@ function Branch({
   kind?: string;
   onClick: () => void;
   onDoubleClick?: () => void;
+  onContextMenu?: (e: React.MouseEvent) => void;
 }) {
   return (
     <div
@@ -490,6 +607,7 @@ function Branch({
       style={{ paddingLeft: 8 + (depth - 1) * 12 }}
       onClick={onClick}
       onDoubleClick={onDoubleClick}
+      onContextMenu={onContextMenu}
     >
       <span className="w-3 shrink-0 text-center text-[10px] text-zinc-500">
         {loading ? "…" : open ? "▾" : "▸"}

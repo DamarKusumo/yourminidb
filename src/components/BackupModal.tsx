@@ -15,6 +15,9 @@ type TabId = "general" | "format" | "objects" | "preview";
 
 interface Props {
   tab: OpenTab;
+  initialMode?: "backup" | "restore";
+  presetSchemas?: string[];
+  presetTables?: string[];
   onClose: () => void;
   onError: (msg: string) => void;
 }
@@ -24,8 +27,15 @@ interface ChecklistItem {
   checked: boolean;
 }
 
-export default function BackupModal({ tab, onClose, onError }: Props) {
-  const [mode, setMode] = useState<Mode>("backup");
+export default function BackupModal({
+  tab,
+  initialMode,
+  presetSchemas,
+  presetTables,
+  onClose,
+  onError,
+}: Props) {
+  const [mode, setMode] = useState<Mode>(initialMode ?? "backup");
   const [activeTab, setActiveTab] = useState<TabId>("general");
 
   // General
@@ -82,13 +92,18 @@ export default function BackupModal({ tab, onClose, onError }: Props) {
             .listTables(tab.connectionId, tab.database, tab.schema)
             .catch(() => [] as { name: string }[]),
         ]);
-        setSchemas(dbs.map((s) => ({ name: s.name, checked: false })));
-        setTables(tbs.map((t) => ({ name: t.name, checked: false })));
+        // No preset → keep default (unchecked, as before); preset → only preset items checked.
+        setSchemas(
+          dbs.map((s) => ({ name: s.name, checked: presetSchemas?.includes(s.name) ?? false })),
+        );
+        setTables(
+          tbs.map((t) => ({ name: t.name, checked: presetTables?.includes(t.name) ?? false })),
+        );
       } catch {
         // checklist is optional
       }
     })();
-  }, [tab]);
+  }, [tab, presetSchemas, presetTables]);
 
   // Event listeners for job logs
   useEffect(() => {

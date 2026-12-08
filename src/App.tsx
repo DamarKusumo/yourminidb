@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { api } from "./api";
 import type { ConnectionConfig, OpenTab, SavedConnection } from "./types";
-import Sidebar from "./components/Sidebar";
+import Sidebar, { type BackupRequest } from "./components/Sidebar";
 import DataView from "./components/DataView";
 import ObjectView from "./components/ObjectView";
 import ConnectionDialog from "./components/ConnectionDialog";
@@ -16,7 +16,7 @@ export default function App() {
   const [showConnDialog, setShowConnDialog] = useState(false);
   const [editingConn, setEditingConn] = useState<ConnectionConfig | null>(null);
   const [showSettings, setShowSettings] = useState(false);
-  const [backupTab, setBackupTab] = useState<OpenTab | null>(null);
+  const [backupReq, setBackupReq] = useState<BackupRequest | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const refreshConnections = useCallback(async () => {
@@ -146,7 +146,7 @@ export default function App() {
               setError(String(e));
             }
           }}
-          onBackup={(tab) => setBackupTab(tab)}
+          onBackup={setBackupReq}
         />
 
         <main className="flex min-w-0 flex-1 flex-col">
@@ -187,7 +187,7 @@ export default function App() {
                 <DataView
                   key={activeTab.key}
                   tab={activeTab}
-                  onBackup={() => setBackupTab(activeTab)}
+                  onBackup={() => setBackupReq({ tab: activeTab, mode: "backup" })}
                 />
               ) : activeConn ? (
                 <ObjectView
@@ -239,8 +239,15 @@ export default function App() {
         <SettingsModal onClose={() => setShowSettings(false)} onError={setError} />
       )}
 
-      {backupTab && (
-        <BackupModal tab={backupTab} onClose={() => setBackupTab(null)} onError={setError} />
+      {backupReq && (
+        <BackupModal
+          tab={backupReq.tab}
+          initialMode={backupReq.mode}
+          presetSchemas={backupReq.presetSchemas}
+          presetTables={backupReq.presetTables}
+          onClose={() => setBackupReq(null)}
+          onError={setError}
+        />
       )}
     </div>
   );
