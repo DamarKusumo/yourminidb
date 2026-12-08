@@ -112,6 +112,19 @@ pub struct SqliteBackupOptions {
     pub output_path: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ExecuteSqlOptions {
+    pub db_type: String,          // "postgres" | "mysql" | "sqlite"
+    pub host: String,
+    pub port: Option<u16>,
+    pub username: String,
+    pub database: String,         // pg/mysql target; "" for sqlite
+    pub schema: Option<String>,   // postgres only
+    pub path: String,             // sqlite db file; "" otherwise
+    pub input_path: String,
+    pub extra_flags: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum BackupJobSpec {
@@ -120,6 +133,7 @@ pub enum BackupJobSpec {
     MysqlDump(MysqlDumpOptions),
     MysqlRestore(MysqlRestoreOptions),
     SqliteBackup(SqliteBackupOptions),
+    ExecuteSql(ExecuteSqlOptions),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -137,6 +151,7 @@ pub fn resolve_binary(settings: &Settings, key: &str, default_name: &str) -> Str
         "mysqldump" => &settings.mysqldump,
         "mysql" => &settings.mysql,
         "sqlite3" => &settings.sqlite3,
+        "psql" => "", // no Settings field; PATH lookup only
         _ => "",
     };
     if !custom.trim().is_empty() {
@@ -439,7 +454,59 @@ pub fn build_command(
             // Handled natively — no external binary required.
             Ok(("(native rusqlite backup)".into(), vec![], HashMap::new()))
         }
+        BackupJobSpec::ExecuteSql(o) => {
+            match o.db_type.as_str() {
+                "postgres" => {
+                    let bin = resolve_binary(settings, "psql", "psql");
+                    let mut args: Vec<String> = vec!["-h".into(), o.host.clone()];
+                    if let Some(p) = o.port {
+                        args.push("-p".into());
+                        args.push(p.to_string());
+                    }
+                    args.push("-U".into());
+                    args.push(o.username.clone());
+                    args.push("-d".into());
+                    args.push(o.database.clone());
+                    args.extend(split_extra(&o.extra_flags));
+                    args.push("-f".into());
+                    args.push(o.input_path.clone());
+                    if let Some(schema) = &o.schema {
+                        if !is_safe_identifier(schema) {
+                            return Err(format!("Unsafe schema identifier: {schema}"));
+                        }
+                        env.insert("PGOPTIONS".into(), format!("-c search_path={schema}"));
+                    }
+                    env.insert("PGPASSWORD".into(), password.to_string());
+                    Ok((bin, args, env))
+                }
+                "mysql" => {
+                    let bin = resolve_binary(settings, "mysql", "mysql");
+                    let mut args: Vec<String> = vec!["-h".into(), o.host.clone()];
+                    if let Some(p) = o.port {
+                        args.push("-P".into());
+                        args.push(p.to_string());
+                    }
+                    args.push("-u".into());
+                    args.push(o.username.clone());
+                    args.extend(split_extra(&o.extra_flags));
+                    args.push(o.database.clone());
+                    env.insert("MYSQL_PWD".into(), password.to_string());
+                    Ok((bin, args, env))
+                }
+                "sqlite" => {
+                    let bin = resolve_binary(settings, "sqlite3", "sqlite3");
+                    Ok((bin, vec![o.path.clone()], env))
+                }
+                other => Err(format!("Unsupported db_type for execute_sql: {other}")),
+            }
+        }
     }
+}
+
+fn is_safe_identifier(s: &str) -> bool {
+    let mut it = s.chars();
+    matches!(it.next(), Some(c) if c.is_ascii_alphabetic() || c == '_')
+        && it.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 pub fn preview_command(
@@ -553,11 +620,22 @@ pub async fn start_job<R: tauri::Runtime>(
     let (bin, args, env) = build_command(&settings, &spec, &password)?;
     let preview = preview_command(&settings, &spec, &password)?;
 
+    // Some restores pipe the SQL file into stdin (psql uses -f instead).
+    let stdin_path = match &spec {
+        BackupJobSpec::MysqlRestore(o) => Some(o.input_path.clone()),
+        BackupJobSpec::ExecuteSql(o)
+            if o.db_type == "mysql" || o.db_type == "sqlite" =>
+        {
+            Some(o.input_path.clone())
+        }
+        _ => None,
+    };
+
     let mut cmd = Command::new(&bin);
     cmd.args(&args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .stdin(if matches!(spec, BackupJobSpec::MysqlRestore(_)) {
+        .stdin(if stdin_path.is_some() {
             Stdio::piped()
         } else {
             Stdio::null()
@@ -613,10 +691,9 @@ pub async fn start_job<R: tauri::Runtime>(
         });
     }
 
-    // mysql restore: pipe file into stdin
-    if let BackupJobSpec::MysqlRestore(o) = &spec {
+    // pipe the SQL file into stdin
+    if let Some(path) = stdin_path {
         if let Some(stdin) = stdin.take() {
-            let path = o.input_path.clone();
             tokio::spawn(async move {
                 use tokio::io::AsyncWriteExt;
                 let data = tokio::fs::read(&path).await.unwrap_or_default();
@@ -703,6 +780,61 @@ static SQLITE_CANCELS: std::sync::OnceLock<
 fn sqlite_cancels(
 ) -> &'static std::sync::Mutex<HashMap<String, std::sync::Arc<std::sync::atomic::AtomicBool>>> {
     SQLITE_CANCELS.get_or_init(Default::default)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn opts(db_type: &str) -> ExecuteSqlOptions {
+        ExecuteSqlOptions {
+            db_type: db_type.into(), host: "h".into(), port: Some(1),
+            username: "u".into(), database: "d".into(),
+            schema: None, path: String::new(),
+            input_path: "/tmp/in.sql".into(), extra_flags: String::new(),
+        }
+    }
+
+    #[test]
+    fn build_command_sets_pgoptions_for_schema() {
+        let mut o = opts("postgres");
+        o.schema = Some("app".into());
+        let (bin, args, env) =
+            build_command(&Settings::default(), &BackupJobSpec::ExecuteSql(o), "pw").unwrap();
+        assert!(bin.contains("psql"));
+        assert_eq!(env.get("PGOPTIONS").map(String::as_str), Some("-c search_path=app"));
+        assert_eq!(env.get("PGPASSWORD").map(String::as_str), Some("pw"));
+        assert!(args.contains(&"-f".to_string()));
+    }
+
+    #[test]
+    fn build_command_rejects_unsafe_schema_identifier() {
+        let mut o = opts("postgres");
+        o.schema = Some("app; drop".into());
+        assert!(build_command(&Settings::default(), &BackupJobSpec::ExecuteSql(o), "pw").is_err());
+    }
+
+    #[test]
+    fn build_command_mysql_and_sqlite_shapes() {
+        let (_, args, env) =
+            build_command(&Settings::default(), &BackupJobSpec::ExecuteSql(opts("mysql")), "pw").unwrap();
+        assert!(args.contains(&"d".to_string()));
+        assert_eq!(env.get("MYSQL_PWD").map(String::as_str), Some("pw"));
+        let mut o = opts("sqlite");
+        o.path = "/x/db.sqlite".into();
+        let (_, args, _) =
+            build_command(&Settings::default(), &BackupJobSpec::ExecuteSql(o), "").unwrap();
+        assert_eq!(args, vec!["/x/db.sqlite".to_string()]);
+    }
+
+    #[test]
+    fn preview_masks_execute_sql_password() {
+        let mut o = opts("postgres");
+        o.schema = Some("app".into());
+        let p = preview_command(&Settings::default(), &BackupJobSpec::ExecuteSql(o), "hunter2").unwrap();
+        assert!(!p.contains("hunter2"));
+        assert!(p.contains("***"));
+    }
 }
 
 fn sqlite_backup<R: tauri::Runtime>(
