@@ -60,6 +60,8 @@ pub fn command_handler<R: tauri::Runtime>() -> tauri::Builder<R> {
         commands::list_schemas,
         commands::list_tables,
         commands::get_table_metadata,
+        commands::get_database_properties,
+        commands::get_schema_properties,
         commands::query_table_data,
         commands::get_settings,
         commands::save_settings,

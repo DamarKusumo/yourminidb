@@ -166,7 +166,7 @@ pub async fn list_schemas(
     state: tauri::State<'_, SharedState>,
     id: String,
     database: Option<String>,
-) -> Result<Vec<String>, String> {
+) -> Result<Vec<SchemaMeta>, String> {
     let mgr = state.manager.read().await;
     let pool = mgr
         .pools
@@ -217,6 +217,52 @@ pub async fn query_table_data(
         .get(&req.connection_id)
         .ok_or_else(|| format!("Not connected: {}", req.connection_id))?;
     crate::db::query_data(pool, &req).await
+}
+
+#[tauri::command]
+pub async fn get_database_properties(
+    state: tauri::State<'_, SharedState>,
+    id: String,
+    database: Option<String>,
+) -> Result<Vec<PropItem>, String> {
+    let mgr = state.manager.read().await;
+    let pool = mgr
+        .pools
+        .get(&id)
+        .ok_or_else(|| format!("Not connected: {id}"))?;
+    let mut props =
+        crate::db::database_properties(pool, database.as_deref().unwrap_or_default()).await?;
+    if matches!(pool, DbPool::Sqlite(_)) {
+        // SQLite has no server-side metadata for the file itself.
+        let path = mgr
+            .configs
+            .get(&id)
+            .map(|c| c.path.clone())
+            .unwrap_or_default();
+        props.push(PropItem {
+            label: "File path".into(),
+            value: path,
+        });
+    }
+    Ok(props)
+}
+
+#[tauri::command]
+pub async fn get_schema_properties(
+    state: tauri::State<'_, SharedState>,
+    id: String,
+    database: Option<String>,
+    schema: String,
+) -> Result<Vec<PropItem>, String> {
+    // `database` is accepted for IPC parity with the frontend but unused: the
+    // current connection already selects the database.
+    let _ = database;
+    let mgr = state.manager.read().await;
+    let pool = mgr
+        .pools
+        .get(&id)
+        .ok_or_else(|| format!("Not connected: {id}"))?;
+    crate::db::schema_properties(pool, &schema).await
 }
 
 // ---- Settings ----

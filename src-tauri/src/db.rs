@@ -38,6 +38,21 @@ pub struct TableMeta {
     pub name: String,
     pub schema: Option<String>,
     pub kind: String,
+    #[serde(default)]
+    pub comment: String,
+}
+
+/// One read-only property row for the object-view properties form.
+#[derive(Serialize, Clone, Debug)]
+pub struct PropItem {
+    pub label: String,
+    pub value: String,
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct SchemaMeta {
+    pub name: String,
+    pub comment: String,
 }
 
 #[derive(serde::Deserialize, Serialize, Clone, Debug)]
@@ -192,27 +207,45 @@ pub async fn list_databases(pool: &DbPool) -> Result<Vec<String>, String> {
     }
 }
 
-pub async fn list_schemas(pool: &DbPool, database: Option<&str>) -> Result<Vec<String>, String> {
+pub async fn list_schemas(
+    pool: &DbPool,
+    database: Option<&str>,
+) -> Result<Vec<SchemaMeta>, String> {
     match pool {
         DbPool::Postgres(p) => {
             let rows = sqlx::query(
-                "SELECT schema_name FROM information_schema.schemata \
-                 WHERE schema_name NOT IN ('pg_catalog','information_schema') \
-                 ORDER BY schema_name",
+                "SELECT ns.nspname AS name, COALESCE(obj_description(ns.oid), '') AS comment \
+                 FROM pg_namespace ns \
+                 JOIN information_schema.schemata s ON s.schema_name = ns.nspname \
+                 WHERE ns.nspname NOT IN ('pg_catalog','information_schema') \
+                 ORDER BY ns.nspname",
             )
             .fetch_all(p)
             .await
             .map_err(|e| e.to_string())?;
             Ok(rows
                 .iter()
-                .map(|r| r.get::<String, _>("schema_name"))
+                .map(|r| SchemaMeta {
+                    name: r.get("name"),
+                    comment: r.get("comment"),
+                })
                 .collect())
         }
         DbPool::MySql(_) => {
             let _ = database;
-            list_databases(pool).await
+            Ok(list_databases(pool)
+                .await?
+                .into_iter()
+                .map(|name| SchemaMeta {
+                    name,
+                    comment: String::new(),
+                })
+                .collect())
         }
-        DbPool::Sqlite(_) => Ok(vec!["main".into()]),
+        DbPool::Sqlite(_) => Ok(vec![SchemaMeta {
+            name: "main".into(),
+            comment: String::new(),
+        }]),
     }
 }
 
@@ -224,13 +257,15 @@ pub async fn list_tables(
     match pool {
         DbPool::Postgres(p) => {
             let schema = schema.unwrap_or("public");
+            // Same set as pg_tables (r,p) ∪ pg_views (v); pg_class join adds comments.
             let rows = sqlx::query(
-                "SELECT tablename AS name, 'table' AS kind FROM pg_tables \
-                 WHERE schemaname = $1 \
-                 UNION ALL \
-                 SELECT viewname AS name, 'view' AS kind FROM pg_views \
-                 WHERE schemaname = $1 \
-                 ORDER BY name",
+                "SELECT c.relname AS name, \
+                        CASE WHEN c.relkind = 'v' THEN 'view' ELSE 'table' END AS kind, \
+                        COALESCE(obj_description(c.oid), '') AS comment \
+                 FROM pg_class c \
+                 JOIN pg_namespace n ON n.oid = c.relnamespace \
+                 WHERE n.nspname = $1 AND c.relkind IN ('r','p','v') \
+                 ORDER BY c.relname",
             )
             .bind(schema)
             .fetch_all(p)
@@ -242,6 +277,7 @@ pub async fn list_tables(
                     name: r.get("name"),
                     schema: Some(schema.to_string()),
                     kind: r.get("kind"),
+                    comment: r.get("comment"),
                 })
                 .collect())
         }
@@ -250,7 +286,8 @@ pub async fn list_tables(
             // CAST: MySQL 8 returns ENUM table_type as BINARY to sqlx.
             let rows = if let Some(db) = db {
                 sqlx::query(
-                    "SELECT CAST(table_name AS CHAR) AS name, CAST(table_type AS CHAR) AS kind \
+                    "SELECT CAST(table_name AS CHAR) AS name, CAST(table_type AS CHAR) AS kind, \
+                            CAST(table_comment AS CHAR) AS comment \
                      FROM information_schema.tables WHERE table_schema = ? \
                      ORDER BY table_name",
                 )
@@ -260,7 +297,8 @@ pub async fn list_tables(
                 .map_err(|e| e.to_string())?
             } else {
                 sqlx::query(
-                    "SELECT CAST(table_name AS CHAR) AS name, CAST(table_type AS CHAR) AS kind \
+                    "SELECT CAST(table_name AS CHAR) AS name, CAST(table_type AS CHAR) AS kind, \
+                            CAST(table_comment AS CHAR) AS comment \
                      FROM information_schema.tables \
                      WHERE table_schema = DATABASE() ORDER BY table_name",
                 )
@@ -281,6 +319,7 @@ pub async fn list_tables(
                         name: r.get("name"),
                         schema: db.map(|d| d.to_string()),
                         kind: kind.into(),
+                        comment: r.get("comment"),
                     }
                 })
                 .collect())
@@ -300,9 +339,127 @@ pub async fn list_tables(
                     name: r.get("name"),
                     schema: Some("main".into()),
                     kind: r.get("type"),
+                    comment: String::new(),
                 })
                 .collect())
         }
+    }
+}
+
+pub async fn database_properties(pool: &DbPool, database: &str) -> Result<Vec<PropItem>, String> {
+    match pool {
+        DbPool::Postgres(p) => {
+            let row = sqlx::query(
+                "SELECT pg_get_userbyid(datdba), pg_encoding_to_char(encoding), \
+                        datcollate, datctype, shobj_description(oid,'pg_database') \
+                 FROM pg_database WHERE datname=$1",
+            )
+            .bind(database)
+            .fetch_optional(p)
+            .await
+            .map_err(|e| e.to_string())?;
+            Ok(match row {
+                Some(r) => vec![
+                    PropItem {
+                        label: "Owner".into(),
+                        value: r.get(0),
+                    },
+                    PropItem {
+                        label: "Encoding".into(),
+                        value: r.get(1),
+                    },
+                    PropItem {
+                        label: "Collation".into(),
+                        value: r.get(2),
+                    },
+                    PropItem {
+                        label: "CTYPE".into(),
+                        value: r.get(3),
+                    },
+                    PropItem {
+                        label: "Comment".into(),
+                        // NULL when no comment has been set.
+                        value: r.get::<Option<String>, _>(4).unwrap_or_default(),
+                    },
+                ],
+                None => vec![],
+            })
+        }
+        DbPool::MySql(p) => {
+            let row = sqlx::query(
+                "SELECT CAST(default_character_set_name AS CHAR), \
+                        CAST(default_collation_name AS CHAR) \
+                 FROM information_schema.schemata WHERE schema_name = ?",
+            )
+            .bind(database)
+            .fetch_optional(p)
+            .await
+            .map_err(|e| e.to_string())?;
+            Ok(match row {
+                Some(r) => vec![
+                    PropItem {
+                        label: "Charset".into(),
+                        value: r.get(0),
+                    },
+                    PropItem {
+                        label: "Collation".into(),
+                        value: r.get(1),
+                    },
+                ],
+                None => vec![],
+            })
+        }
+        DbPool::Sqlite(p) => {
+            let ps = sqlx::query("PRAGMA page_size")
+                .fetch_one(p)
+                .await
+                .map_err(|e| e.to_string())?;
+            let jm = sqlx::query("PRAGMA journal_mode")
+                .fetch_one(p)
+                .await
+                .map_err(|e| e.to_string())?;
+            let page_size: i64 = ps.get(0);
+            let mode: String = jm.get(0);
+            Ok(vec![
+                PropItem {
+                    label: "Page size".into(),
+                    value: page_size.to_string(),
+                },
+                PropItem {
+                    label: "Journal mode".into(),
+                    value: mode,
+                },
+            ])
+        }
+    }
+}
+
+pub async fn schema_properties(pool: &DbPool, schema: &str) -> Result<Vec<PropItem>, String> {
+    match pool {
+        DbPool::Postgres(p) => {
+            let row = sqlx::query(
+                "SELECT pg_get_userbyid(nspowner), obj_description(oid) \
+                 FROM pg_namespace WHERE nspname=$1",
+            )
+            .bind(schema)
+            .fetch_optional(p)
+            .await
+            .map_err(|e| e.to_string())?;
+            Ok(match row {
+                Some(r) => vec![
+                    PropItem {
+                        label: "Owner".into(),
+                        value: r.get(0),
+                    },
+                    PropItem {
+                        label: "Comment".into(),
+                        value: r.get::<Option<String>, _>(1).unwrap_or_default(),
+                    },
+                ],
+                None => vec![],
+            })
+        }
+        _ => Err("Schema properties only supported for PostgreSQL".into()),
     }
 }
 
@@ -1017,5 +1174,29 @@ mod tests {
 
         drop(pool);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn sqlite_database_properties_and_list_comments() {
+        let p = sqlx::sqlite::SqlitePoolOptions::new().connect("sqlite::memory:").await.unwrap();
+        sqlx::query("CREATE TABLE t (id INT)").execute(&p).await.unwrap();
+        let pool = DbPool::Sqlite(p);
+        let props = database_properties(&pool, "").await.unwrap();
+        assert!(props.iter().any(|i| i.label == "Page size"));
+        let tables = list_tables(&pool, None, None).await.unwrap();
+        assert_eq!(tables[0].comment, ""); // sqlite provides no comments
+        let schemas = list_schemas(&pool, None).await.unwrap();
+        assert!(schemas.iter().any(|s| s.name == "main"));
+    }
+
+    #[tokio::test]
+    async fn schema_properties_rejects_non_postgres() {
+        let p = sqlx::sqlite::SqlitePoolOptions::new()
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        let pool = DbPool::Sqlite(p);
+        let e = schema_properties(&pool, "main").await.unwrap_err();
+        assert_eq!(e, "Schema properties only supported for PostgreSQL");
     }
 }

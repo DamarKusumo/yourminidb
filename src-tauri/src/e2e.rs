@@ -161,7 +161,7 @@ async fn e2e_postgres_connect_query_backup_restore() {
     )
     .await
     .expect("list_schemas");
-    assert!(schemas.iter().any(|s| s == "app"), "schemas={schemas:?}");
+    assert!(schemas.iter().any(|s| s.name == "app"), "schemas={schemas:?}");
 
     let tables = commands::list_tables(
         app.state::<SharedState>(),
