@@ -1,11 +1,13 @@
 import { useState } from "react";
 import { api } from "../api";
-import type { OpenTab, SavedConnection, TableMeta } from "../types";
+import type { OpenTab, SavedConnection, SchemaMeta, TableMeta } from "../types";
 
 interface Props {
   connections: SavedConnection[];
   connectedIds: Set<string>;
   onOpenTable: (tab: OpenTab) => void;
+  onOpenDatabase: (conn: SavedConnection, database: string) => void;
+  onOpenSchema: (conn: SavedConnection, database: string, schema: string) => void;
   onRefresh: () => Promise<void>;
   onEdit: (c: SavedConnection) => void;
   onDelete: (id: string) => Promise<void>;
@@ -14,13 +16,15 @@ interface Props {
 
 interface TreeState {
   expanded: Set<string>;
-  nodes: Record<string, TableMeta[] | string[]>;
+  nodes: Record<string, TableMeta[] | SchemaMeta[] | string[]>;
 }
 
 export default function Sidebar({
   connections,
   connectedIds,
   onOpenTable,
+  onOpenDatabase,
+  onOpenSchema,
   onRefresh,
   onEdit,
   onDelete,
@@ -69,6 +73,7 @@ export default function Sidebar({
       database: database ?? (conn.database || undefined),
       schema: sc,
       table,
+      level: "table",
     });
   };
 
@@ -87,6 +92,7 @@ export default function Sidebar({
       database: database ?? (conn.database || undefined),
       schema: sc,
       table,
+      level: "table",
     });
   };
 
@@ -126,6 +132,8 @@ export default function Sidebar({
               }
             }}
             onOpenTable={openTable}
+            onOpenDatabase={onOpenDatabase}
+            onOpenSchema={onOpenSchema}
             onBackup={backupTable}
             onContextMenu={(e) => {
               e.preventDefault();
@@ -177,6 +185,8 @@ function ConnectionNode({
   onToggle,
   onConnectToggle,
   onOpenTable,
+  onOpenDatabase,
+  onOpenSchema,
   onBackup,
   onContextMenu,
 }: {
@@ -192,6 +202,8 @@ function ConnectionNode({
     sc: string | undefined,
     table: string,
   ) => void;
+  onOpenDatabase: (conn: SavedConnection, database: string) => void;
+  onOpenSchema: (conn: SavedConnection, database: string, schema: string) => void;
   onBackup: (
     conn: SavedConnection,
     db: string | undefined,
@@ -238,6 +250,8 @@ function ConnectionNode({
                 busy={busy}
                 onToggle={onToggle}
                 onOpenTable={onOpenTable}
+                onOpenDatabase={onOpenDatabase}
+                onOpenSchema={onOpenSchema}
                 onBackup={onBackup}
               />
             ))}
@@ -254,6 +268,8 @@ function DatabaseNode({
   busy,
   onToggle,
   onOpenTable,
+  onOpenDatabase,
+  onOpenSchema,
   onBackup,
 }: {
   conn: SavedConnection;
@@ -267,6 +283,8 @@ function DatabaseNode({
     sc: string | undefined,
     table: string,
   ) => void;
+  onOpenDatabase: (conn: SavedConnection, database: string) => void;
+  onOpenSchema: (conn: SavedConnection, database: string, schema: string) => void;
   onBackup: (
     conn: SavedConnection,
     db: string | undefined,
@@ -277,7 +295,7 @@ function DatabaseNode({
   // PG: expand to schemas; MySQL/SQLite: expand to tables
   const branchKey = `br:${conn.id}:${db}`;
   const open = tree.expanded.has(branchKey);
-  const items = tree.nodes[branchKey] as (string | TableMeta)[] | undefined;
+  const items = tree.nodes[branchKey] as (SchemaMeta | TableMeta)[] | undefined;
   const isPg = conn.db_type === "postgres";
 
   return (
@@ -296,20 +314,23 @@ function DatabaseNode({
               : () => api.listTables(conn.id, db),
           )
         }
+        onDoubleClick={() => onOpenDatabase(conn, db)}
       />
       {open &&
         (items ?? []).map((item) => {
-          if (typeof item === "string" && isPg) {
+          if (isPg) {
+            const s = item as SchemaMeta;
             return (
               <SchemaNode
-                key={`${db}/${item}`}
+                key={`${db}/${s.name}`}
                 conn={conn}
                 db={db}
-                schema={item}
+                schema={s.name}
                 tree={tree}
                 busy={busy}
                 onToggle={onToggle}
                 onOpenTable={onOpenTable}
+                onOpenSchema={onOpenSchema}
                 onBackup={onBackup}
               />
             );
@@ -340,6 +361,7 @@ function SchemaNode({
   busy,
   onToggle,
   onOpenTable,
+  onOpenSchema,
   onBackup,
 }: {
   conn: SavedConnection;
@@ -354,6 +376,7 @@ function SchemaNode({
     sc: string | undefined,
     table: string,
   ) => void;
+  onOpenSchema: (conn: SavedConnection, database: string, schema: string) => void;
   onBackup: (
     conn: SavedConnection,
     db: string | undefined,
@@ -374,6 +397,7 @@ function SchemaNode({
         depth={3}
         kind="schema"
         onClick={() => void onToggle(key, () => api.listTables(conn.id, db, schema))}
+        onDoubleClick={() => onOpenSchema(conn, db, schema)}
       />
       {open &&
         tables.map((t) => (
@@ -450,6 +474,7 @@ function Branch({
   depth,
   kind,
   onClick,
+  onDoubleClick,
 }: {
   label: string;
   open: boolean;
@@ -457,12 +482,14 @@ function Branch({
   depth: number;
   kind?: string;
   onClick: () => void;
+  onDoubleClick?: () => void;
 }) {
   return (
     <div
       className="flex cursor-pointer items-center gap-1.5 rounded px-2 py-1 hover:bg-zinc-800/60"
       style={{ paddingLeft: 8 + (depth - 1) * 12 }}
       onClick={onClick}
+      onDoubleClick={onDoubleClick}
     >
       <span className="w-3 shrink-0 text-center text-[10px] text-zinc-500">
         {loading ? "…" : open ? "▾" : "▸"}

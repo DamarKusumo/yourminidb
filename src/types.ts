@@ -26,17 +26,42 @@ export interface SavedConnection {
   has_password: boolean;
 }
 
+export interface FkRef {
+  table: string;
+  schema: string | null;
+  database: string | null;
+  local_columns: string[];
+  ref_columns: string[];
+}
+
 export interface ColumnMeta {
   name: string;
   data_type: string;
   nullable: boolean;
   primary_key: boolean;
+  fk?: FkRef;
 }
 
 export interface TableMeta {
   name: string;
   schema: string | null;
   kind: string;
+  comment: string;
+}
+
+export interface SchemaMeta {
+  name: string;
+  comment: string;
+}
+
+export interface PropItem {
+  label: string;
+  value: string;
+}
+
+export interface FkFilter {
+  columns: string[];
+  values: unknown[];
 }
 
 export interface SortCol {
@@ -79,6 +104,8 @@ export interface Settings {
   sqlite3: string;
 }
 
+export type TabLevel = "database" | "schema" | "table";
+
 export interface OpenTab {
   key: string;
   connectionId: string;
@@ -86,6 +113,9 @@ export interface OpenTab {
   database?: string;
   schema?: string;
   table: string;
+  level: TabLevel;
+  /** Task 9: FK drill-down filter applied on open. */
+  initialFk?: FkFilter | null;
 }
 
 // ---- Backup specs (mirror Rust serde tag = "kind", rename_all = snake_case) ----

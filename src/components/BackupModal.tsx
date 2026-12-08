@@ -6,6 +6,7 @@ import type {
   JobExit,
   JobLog,
   OpenTab,
+  SchemaMeta,
   StartedJob,
 } from "../types";
 
@@ -76,12 +77,12 @@ export default function BackupModal({ tab, onClose, onError }: Props) {
     void (async () => {
       try {
         const [dbs, tbs] = await Promise.all([
-          api.listSchemas(tab.connectionId, tab.database).catch(() => [] as string[]),
+          api.listSchemas(tab.connectionId, tab.database).catch(() => [] as SchemaMeta[]),
           api
             .listTables(tab.connectionId, tab.database, tab.schema)
             .catch(() => [] as { name: string }[]),
         ]);
-        setSchemas(dbs.map((s) => ({ name: s, checked: false })));
+        setSchemas(dbs.map((s) => ({ name: s.name, checked: false })));
         setTables(tbs.map((t) => ({ name: t.name, checked: false })));
       } catch {
         // checklist is optional

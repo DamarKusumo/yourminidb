@@ -6,9 +6,11 @@ import type {
   ConnectionConfig,
   JobExit,
   JobLog,
+  PropItem,
   QueryRequest,
   QueryResult,
   SavedConnection,
+  SchemaMeta,
   Settings,
   StartedJob,
   TableMeta,
@@ -27,7 +29,7 @@ export const api = {
 
   listDatabases: (id: string) => invoke<string[]>("list_databases", { id }),
   listSchemas: (id: string, database?: string) =>
-    invoke<string[]>("list_schemas", { id, database: database ?? null }),
+    invoke<SchemaMeta[]>("list_schemas", { id, database: database ?? null }),
   listTables: (id: string, database?: string, schema?: string) =>
     invoke<TableMeta[]>("list_tables", {
       id,
@@ -48,6 +50,11 @@ export const api = {
     }),
   queryTableData: (req: QueryRequest) =>
     invoke<QueryResult>("query_table_data", { req }),
+  // Always pass `database` — an omitted database yields an empty panel.
+  getDatabaseProperties: (id: string, database: string) =>
+    invoke<PropItem[]>("get_database_properties", { id, database }),
+  getSchemaProperties: (id: string, database: string, schema: string) =>
+    invoke<PropItem[]>("get_schema_properties", { id, database, schema }),
 
   getSettings: () => invoke<Settings>("get_settings"),
   saveSettings: (settings: Settings) =>

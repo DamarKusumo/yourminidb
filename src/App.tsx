@@ -3,6 +3,7 @@ import { api } from "./api";
 import type { ConnectionConfig, OpenTab, SavedConnection } from "./types";
 import Sidebar from "./components/Sidebar";
 import DataView from "./components/DataView";
+import ObjectView from "./components/ObjectView";
 import ConnectionDialog from "./components/ConnectionDialog";
 import SettingsModal from "./components/SettingsModal";
 import BackupModal from "./components/BackupModal";
@@ -47,6 +48,29 @@ export default function App() {
     setActiveKey(tab.key);
   };
 
+  const openDatabase = (conn: SavedConnection, database: string) => {
+    openTable({
+      key: `db:${conn.id}::${database}`,
+      connectionId: conn.id,
+      connectionName: conn.name,
+      database,
+      table: "",
+      level: "database",
+    });
+  };
+
+  const openSchema = (conn: SavedConnection, database: string, schema: string) => {
+    openTable({
+      key: `sc:${conn.id}::${database}::${schema}`,
+      connectionId: conn.id,
+      connectionName: conn.name,
+      database,
+      schema,
+      table: "",
+      level: "schema",
+    });
+  };
+
   const closeTab = (key: string) => {
     setTabs((prev) => {
       const next = prev.filter((t) => t.key !== key);
@@ -59,6 +83,9 @@ export default function App() {
   };
 
   const activeTab = tabs.find((t) => t.key === activeKey) ?? null;
+  const activeConn = activeTab
+    ? (connections.find((c) => c.id === activeTab.connectionId) ?? null)
+    : null;
 
   return (
     <div className="flex h-full flex-col bg-zinc-950 text-zinc-200">
@@ -92,6 +119,8 @@ export default function App() {
           connections={connections}
           connectedIds={connectedIds}
           onOpenTable={openTable}
+          onOpenDatabase={openDatabase}
+          onOpenSchema={openSchema}
           onRefresh={refreshConnections}
           onEdit={(c) => {
             setEditingConn({
@@ -134,7 +163,9 @@ export default function App() {
                   }`}
                   onClick={() => setActiveKey(t.key)}
                 >
-                  <span className="truncate">{t.table}</span>
+                  <span className="truncate">
+                    {t.level === "table" ? t.table : t.level === "database" ? t.database : t.schema}
+                  </span>
                   <button
                     className="ml-auto rounded px-1 text-zinc-500 hover:text-zinc-200"
                     onClick={(e) => {
@@ -152,11 +183,24 @@ export default function App() {
 
           <div className="min-h-0 flex-1">
             {activeTab ? (
-              <DataView
-                key={activeTab.key}
-                tab={activeTab}
-                onBackup={() => setBackupTab(activeTab)}
-              />
+              activeTab.level === "table" ? (
+                <DataView
+                  key={activeTab.key}
+                  tab={activeTab}
+                  onBackup={() => setBackupTab(activeTab)}
+                />
+              ) : activeConn ? (
+                <ObjectView
+                  key={activeTab.key}
+                  tab={activeTab}
+                  conn={activeConn}
+                  onOpenObject={(level, name) => {
+                    if (level === "database") openDatabase(activeConn, name);
+                    else openSchema(activeConn, activeTab.database ?? activeConn.database, name);
+                  }}
+                  onOpenTable={openTable}
+                />
+              ) : null
             ) : (
               <div className="flex h-full flex-col items-center justify-center gap-2 text-zinc-500">
                 <div className="text-4xl">🗄️</div>
