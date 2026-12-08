@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { open as openFileDialog } from "@tauri-apps/plugin-dialog";
 import { api } from "./api";
-import type { ConnectionConfig, OpenTab, SavedConnection } from "./types";
+import type { ConnectionConfig, FkFilter, FkRef, OpenTab, SavedConnection } from "./types";
 import Sidebar, { type BackupRequest } from "./components/Sidebar";
 import DataView from "./components/DataView";
 import ObjectView from "./components/ObjectView";
@@ -51,9 +51,14 @@ export default function App() {
 
   const openTable = (tab: OpenTab) => {
     setTabs((prev) => {
-      const existing = prev.find((t) => t.key === tab.key);
-      if (existing) return prev;
-      return [...prev, tab];
+      const i = prev.findIndex((t) => t.key === tab.key);
+      if (i < 0) return [...prev, tab];
+      // FK navigation replaces the stored tab (fresh initialFk → refetch);
+      // a normal open of an already-open tab just focuses it (no refetch).
+      if (tab.initialFk === undefined) return prev;
+      const next = [...prev];
+      next[i] = tab;
+      return next;
     });
     setActiveKey(tab.key);
   };
@@ -78,6 +83,21 @@ export default function App() {
       schema,
       table: "",
       level: "schema",
+    });
+  };
+
+  const openFkTarget = (from: OpenTab, ref: FkRef, fk: FkFilter) => {
+    const database = ref.database ?? from.database;
+    const schema = ref.schema ?? from.schema;
+    openTable({
+      key: `${from.connectionId}::${database ?? ""}::${schema ?? ""}::${ref.table}`,
+      connectionId: from.connectionId,
+      connectionName: from.connectionName,
+      database,
+      schema,
+      table: ref.table,
+      level: "table",
+      initialFk: fk,
     });
   };
 
@@ -215,6 +235,7 @@ export default function App() {
                   key={activeTab.key}
                   tab={activeTab}
                   onBackup={() => setBackupReq({ tab: activeTab, mode: "backup" })}
+                  onNavigateFk={(ref, fk) => openFkTarget(activeTab, ref, fk)}
                 />
               ) : activeConn ? (
                 <ObjectView

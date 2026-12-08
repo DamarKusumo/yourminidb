@@ -78,6 +78,8 @@ export interface QueryRequest {
   page_size?: number | null;
   sort: SortCol[];
   filter: string;
+  /** Task 9: FK drill-down filter; null/undefined = none. */
+  fk?: FkFilter | null;
 }
 
 /** Structured cell from Rust: plain JSON primitives or {kind,v} objects. */

@@ -7,7 +7,7 @@ import {
 } from "@tanstack/react-table";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { api } from "../api";
-import type { Cell, ColumnMeta, OpenTab, SortCol } from "../types";
+import type { Cell, ColumnMeta, FkFilter, FkRef, OpenTab, SortCol } from "../types";
 import CellInspector, { cellToDisplay } from "./CellInspector";
 
 /** Row shape: index + one Cell per column (column set is dynamic). */
@@ -18,9 +18,10 @@ const PAGE_PRESETS = [200, 500, 1000];
 interface Props {
   tab: OpenTab;
   onBackup: () => void;
+  onNavigateFk: (ref: FkRef, fk: FkFilter) => void;
 }
 
-export default function DataView({ tab, onBackup }: Props) {
+export default function DataView({ tab, onBackup, onNavigateFk }: Props) {
   const [columns, setColumns] = useState<ColumnMeta[]>([]);
   const [rows, setRows] = useState<RowData[]>([]);
   const [page, setPage] = useState(1);
@@ -37,8 +38,14 @@ export default function DataView({ tab, onBackup }: Props) {
     col: ColumnMeta;
     cell: Cell;
   } | null>(null);
+  const [fk, setFk] = useState<FkFilter | null>(tab.initialFk ?? null);
 
   const scrollRef = useRef<HTMLDivElement>(null);
+
+  // App hands a fresh initialFk object per FK navigation → refetch with it.
+  useEffect(() => {
+    setFk(tab.initialFk ?? null);
+  }, [tab.initialFk]);
 
   const fetchPage = useCallback(
     async (p: number, size: number, sort: SortCol[], filt: string) => {
@@ -54,6 +61,7 @@ export default function DataView({ tab, onBackup }: Props) {
           page_size: size,
           sort,
           filter: filt,
+          fk,
         });
         setColumns(res.columns);
         setRows(res.rows as RowData[]);
@@ -66,7 +74,7 @@ export default function DataView({ tab, onBackup }: Props) {
         setLoading(false);
       }
     },
-    [tab],
+    [tab, fk],
   );
 
   const sortCols: SortCol[] = sorting.map((s) => ({
@@ -77,7 +85,16 @@ export default function DataView({ tab, onBackup }: Props) {
   useEffect(() => {
     void fetchPage(1, allRows ? 0 : pageSize, sortCols, filter);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tab.key, filter, pageSize, allRows]);
+  }, [tab.key, filter, pageSize, allRows, fk]);
+
+  /** Local-column values from this row; ref_columns become the filter columns. */
+  const valuesFor = (ref: FkRef, row: RowData): FkFilter => ({
+    columns: ref.ref_columns,
+    values: ref.local_columns.map((name) => {
+      const i = columns.findIndex((c) => c.name === name);
+      return i >= 0 ? (row[i] ?? null) : null;
+    }),
+  });
 
   const applySort = (next: SortingState) => {
     setSorting(next);
@@ -348,7 +365,22 @@ export default function DataView({ tab, onBackup }: Props) {
                       key={cell.id}
                       className={`flex h-7 min-w-36 max-w-72 shrink-0 cursor-pointer items-center gap-1.5 overflow-hidden border-r border-zinc-900 px-2 ${disp.cls}`}
                       style={{ width: 160 }}
-                      onClick={() => col && setInspector({ col, cell: raw })}
+                      onClick={(e) => {
+                        if (!col) return;
+                        // Ctrl/Cmd+click on a non-null FK cell drills into the
+                        // referenced table. Empty ref col (SQLite rowid FK) would
+                        // make the backend error — skip navigation.
+                        if (
+                          (e.ctrlKey || e.metaKey) &&
+                          col.fk &&
+                          raw !== null &&
+                          !col.fk.ref_columns.includes("")
+                        ) {
+                          onNavigateFk(col.fk, valuesFor(col.fk, row.original as RowData));
+                          return;
+                        }
+                        setInspector({ col, cell: raw });
+                      }}
                       title={disp.text}
                     >
                       <span className="truncate">{disp.text}</span>
@@ -379,6 +411,19 @@ export default function DataView({ tab, onBackup }: Props) {
         </span>
         {hasMore && <span className="text-emerald-500">more pages available</span>}
         {filter && <span className="truncate">filter: {filter}</span>}
+        {fk && (
+          <span className="truncate text-emerald-600/90">
+            fk: {fk.columns[0]} = {cellToDisplay(fk.values[0] as Cell).text}
+            <button
+              type="button"
+              className="ml-1 rounded px-1 text-zinc-500 hover:text-zinc-200"
+              onClick={() => setFk(null)}
+              title="Clear FK filter"
+            >
+              ×
+            </button>
+          </span>
+        )}
         <span className="ml-auto">click a cell to inspect</span>
       </div>
 
