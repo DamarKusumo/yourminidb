@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
+import { open as openFileDialog } from "@tauri-apps/plugin-dialog";
 import { api } from "./api";
 import type { ConnectionConfig, OpenTab, SavedConnection } from "./types";
 import Sidebar, { type BackupRequest } from "./components/Sidebar";
@@ -7,6 +8,7 @@ import ObjectView from "./components/ObjectView";
 import ConnectionDialog from "./components/ConnectionDialog";
 import SettingsModal from "./components/SettingsModal";
 import BackupModal from "./components/BackupModal";
+import JobDialog from "./components/JobDialog";
 
 export default function App() {
   const [connections, setConnections] = useState<SavedConnection[]>([]);
@@ -17,6 +19,12 @@ export default function App() {
   const [editingConn, setEditingConn] = useState<ConnectionConfig | null>(null);
   const [showSettings, setShowSettings] = useState(false);
   const [backupReq, setBackupReq] = useState<BackupRequest | null>(null);
+  const [execReq, setExecReq] = useState<{
+    connectionId: string;
+    database?: string;
+    schema?: string;
+    inputPath: string;
+  } | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const refreshConnections = useCallback(async () => {
@@ -87,6 +95,21 @@ export default function App() {
     ? (connections.find((c) => c.id === activeTab.connectionId) ?? null)
     : null;
 
+  const execSqlFile = (conn: SavedConnection, database?: string, schema?: string) => {
+    void (async () => {
+      try {
+        const path = await openFileDialog({
+          multiple: false,
+          filters: [{ name: "SQL", extensions: ["sql"] }],
+        });
+        if (path && typeof path === "string")
+          setExecReq({ connectionId: conn.id, database, schema, inputPath: path });
+      } catch (e) {
+        setError(String(e));
+      }
+    })();
+  };
+
   return (
     <div className="flex h-full flex-col bg-zinc-950 text-zinc-200">
       {/* Title bar / toolbar */}
@@ -147,6 +170,7 @@ export default function App() {
             }
           }}
           onBackup={setBackupReq}
+          onExecSql={execSqlFile}
         />
 
         <main className="flex min-w-0 flex-1 flex-col">
@@ -246,6 +270,18 @@ export default function App() {
           presetSchemas={backupReq.presetSchemas}
           presetTables={backupReq.presetTables}
           onClose={() => setBackupReq(null)}
+          onError={setError}
+        />
+      )}
+
+      {execReq && (
+        <JobDialog
+          title="Execute SQL file"
+          connectionId={execReq.connectionId}
+          database={execReq.database}
+          schema={execReq.schema}
+          inputPath={execReq.inputPath}
+          onClose={() => setExecReq(null)}
           onError={setError}
         />
       )}

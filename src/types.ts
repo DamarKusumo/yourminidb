@@ -215,12 +215,25 @@ export interface SqliteBackupOptions {
   output_path: string;
 }
 
+export interface ExecuteSqlOptions {
+  db_type: DbType;
+  host: string;
+  port: number | null;
+  username: string;
+  database: string;
+  schema: string | null;
+  path: string;
+  input_path: string;
+  extra_flags: string;
+}
+
 export type BackupJobSpec =
   | ({ kind: "pg_dump" } & PgDumpOptions)
   | ({ kind: "pg_restore" } & PgRestoreOptions)
   | ({ kind: "mysql_dump" } & MysqlDumpOptions)
   | ({ kind: "mysql_restore" } & MysqlRestoreOptions)
-  | ({ kind: "sqlite_backup" } & SqliteBackupOptions);
+  | ({ kind: "sqlite_backup" } & SqliteBackupOptions)
+  | ({ kind: "execute_sql" } & ExecuteSqlOptions);
 
 export interface StartedJob {
   job_id: string;
