@@ -4,6 +4,18 @@ use serde_json::{json, Value};
 use sqlx::postgres::PgPoolOptions;
 use sqlx::sqlite::SqlitePoolOptions;
 use sqlx::Row;
+use std::collections::HashMap;
+
+#[derive(Serialize, Clone, Debug)]
+pub struct FkRef {
+    pub table: String,
+    pub schema: Option<String>,
+    pub database: Option<String>,
+    /// all local cols of the constraint, includes this column
+    pub local_columns: Vec<String>,
+    /// parallel to local_columns
+    pub ref_columns: Vec<String>,
+}
 
 #[derive(Serialize, Clone, Debug)]
 pub struct ColumnMeta {
@@ -11,6 +23,14 @@ pub struct ColumnMeta {
     pub data_type: String,
     pub nullable: bool,
     pub primary_key: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fk: Option<FkRef>,
+}
+
+#[derive(serde::Deserialize, Serialize, Clone, Debug)]
+pub struct FkFilter {
+    pub columns: Vec<String>,
+    pub values: Vec<Value>,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -41,6 +61,9 @@ pub struct QueryRequest {
     /// Optional WHERE fragment (leading WHERE optional)
     #[serde(default)]
     pub filter: String,
+    /// FK navigation filter: rows whose FK columns match these values
+    #[serde(default)]
+    pub fk: Option<FkFilter>,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -313,15 +336,55 @@ pub async fn get_table_metadata(
             .fetch_all(p)
             .await
             .map_err(|e| e.to_string())?;
-            Ok(rows
+            let mut cols: Vec<ColumnMeta> = rows
                 .iter()
                 .map(|r| ColumnMeta {
                     name: r.get("column_name"),
                     data_type: r.get("data_type"),
                     nullable: r.get::<String, _>("is_nullable").eq_ignore_ascii_case("YES"),
                     primary_key: r.get("is_pk"),
+                    fk: None,
                 })
-                .collect())
+                .collect();
+
+            // FK side: join referential_constraints to key_column_usage twice —
+            // local side on the FK constraint, ref side on the unique constraint.
+            let fk_rows = sqlx::query(
+                "SELECT kcu.constraint_name, \
+                        kcu.column_name AS local_column, \
+                        kcu2.table_name AS ref_table, \
+                        kcu2.table_schema AS ref_schema, \
+                        kcu2.column_name AS ref_column \
+                 FROM information_schema.referential_constraints rc \
+                 JOIN information_schema.key_column_usage kcu \
+                   ON kcu.constraint_name = rc.constraint_name \
+                  AND kcu.constraint_schema = rc.constraint_schema \
+                 JOIN information_schema.key_column_usage kcu2 \
+                   ON kcu2.constraint_name = rc.unique_constraint_name \
+                  AND kcu2.constraint_schema = rc.unique_constraint_schema \
+                  AND kcu2.ordinal_position = kcu.position_in_unique_constraint \
+                 WHERE rc.constraint_schema = $1 AND rc.table_name = $2 \
+                 ORDER BY kcu.constraint_name, kcu.ordinal_position",
+            )
+            .bind(schema)
+            .bind(table)
+            .fetch_all(p)
+            .await
+            .map_err(|e| e.to_string())?;
+            let entries: Vec<_> = fk_rows
+                .iter()
+                .map(|r| {
+                    (
+                        r.get::<String, _>("constraint_name"),
+                        r.get::<String, _>("local_column"),
+                        r.get::<String, _>("ref_column"),
+                        r.get::<String, _>("ref_table"),
+                        r.get::<String, _>("ref_schema"),
+                    )
+                })
+                .collect();
+            attach_fks(&mut cols, &fk_map(entries, Dialect::Postgres));
+            Ok(cols)
         }
         DbPool::MySql(p) => {
             let db = database.filter(|d| !d.is_empty());
@@ -356,15 +419,64 @@ pub async fn get_table_metadata(
                 .await
                 .map_err(|e| e.to_string())?
             };
-            Ok(rows
+            let mut cols: Vec<ColumnMeta> = rows
                 .iter()
                 .map(|r| ColumnMeta {
                     name: r.get("column_name"),
                     data_type: r.get("data_type"),
                     nullable: r.get::<String, _>("is_nullable").eq_ignore_ascii_case("YES"),
                     primary_key: r.get::<String, _>("column_key") == "PRI",
+                    fk: None,
                 })
-                .collect())
+                .collect();
+
+            // FK side: local columns from kcu, ref side via referenced_* columns.
+            // CAST: information_schema strings decode as BINARY under sqlx.
+            let fk_sql = if db.is_some() {
+                "SELECT CAST(kcu.constraint_name AS CHAR) AS constraint_name, \
+                        CAST(kcu.column_name AS CHAR) AS local_column, \
+                        CAST(kcu.referenced_table_name AS CHAR) AS ref_table, \
+                        CAST(kcu.referenced_table_schema AS CHAR) AS ref_schema, \
+                        CAST(kcu.referenced_column_name AS CHAR) AS ref_column \
+                 FROM information_schema.referential_constraints rc \
+                 JOIN information_schema.key_column_usage kcu \
+                   ON kcu.constraint_name = rc.constraint_name \
+                  AND kcu.constraint_schema = rc.constraint_schema \
+                 WHERE rc.table_schema = ? AND rc.table_name = ? \
+                 ORDER BY kcu.constraint_name, kcu.ordinal_position"
+            } else {
+                "SELECT CAST(kcu.constraint_name AS CHAR) AS constraint_name, \
+                        CAST(kcu.column_name AS CHAR) AS local_column, \
+                        CAST(kcu.referenced_table_name AS CHAR) AS ref_table, \
+                        CAST(kcu.referenced_table_schema AS CHAR) AS ref_schema, \
+                        CAST(kcu.referenced_column_name AS CHAR) AS ref_column \
+                 FROM information_schema.referential_constraints rc \
+                 JOIN information_schema.key_column_usage kcu \
+                   ON kcu.constraint_name = rc.constraint_name \
+                  AND kcu.constraint_schema = rc.constraint_schema \
+                 WHERE rc.table_schema = DATABASE() AND rc.table_name = ? \
+                 ORDER BY kcu.constraint_name, kcu.ordinal_position"
+            };
+            let fk_rows = if let Some(db) = db {
+                sqlx::query(fk_sql).bind(db).bind(table)
+            } else {
+                sqlx::query(fk_sql).bind(table)
+            };
+            let fk_rows = fk_rows.fetch_all(p).await.map_err(|e| e.to_string())?;
+            let entries: Vec<_> = fk_rows
+                .iter()
+                .map(|r| {
+                    (
+                        r.get::<String, _>("constraint_name"),
+                        r.get::<String, _>("local_column"),
+                        r.get::<String, _>("ref_column"),
+                        r.get::<String, _>("ref_table"),
+                        r.get::<String, _>("ref_schema"),
+                    )
+                })
+                .collect();
+            attach_fks(&mut cols, &fk_map(entries, Dialect::MySql));
+            Ok(cols)
         }
         DbPool::Sqlite(p) => {
             let q = quote_ident(table, Dialect::Sqlite);
@@ -372,15 +484,123 @@ pub async fn get_table_metadata(
                 .fetch_all(p)
                 .await
                 .map_err(|e| e.to_string())?;
-            Ok(rows
+            let mut cols: Vec<ColumnMeta> = rows
                 .iter()
                 .map(|r| ColumnMeta {
                     name: r.get("name"),
                     data_type: r.get::<String, _>("type").to_uppercase(),
                     nullable: r.get::<i64, _>("notnull") == 0,
                     primary_key: r.get::<i64, _>("pk") > 0,
+                    fk: None,
                 })
-                .collect())
+                .collect();
+
+            let fk_rows = sqlx::query(&format!("PRAGMA foreign_key_list({q})"))
+                .fetch_all(p)
+                .await
+                .map_err(|e| e.to_string())?;
+            // `to` is NULL when the FK targets the parent's implicit PK.
+            let mut raw: Vec<(i64, i64, String, String, String, String)> = Vec::new();
+            for r in &fk_rows {
+                raw.push((
+                    r.get("id"),
+                    r.get("seq"),
+                    r.get("table"),
+                    r.get("from"),
+                    r.get::<Option<String>, _>("to").unwrap_or_default(),
+                    "main".into(),
+                ));
+            }
+            raw.sort_by_key(|(id, seq, ..)| (*id, *seq));
+            let entries: Vec<_> = raw
+                .into_iter()
+                .map(|(id, _, reft, local, refc, refs)| (format!("#{id}"), local, refc, reft, refs))
+                .collect();
+            attach_fks(&mut cols, &fk_map(entries, Dialect::Sqlite));
+            Ok(cols)
+        }
+    }
+}
+
+/// Render an FK filter as a SQL boolean expression, e.g. `"id" = 'x'`.
+fn fk_predicate(fk: &FkFilter, d: Dialect) -> Result<String, String> {
+    if fk.columns.is_empty() || fk.columns.len() != fk.values.len() {
+        return Err("FK filter columns/values mismatch".into());
+    }
+    let mut parts = Vec::with_capacity(fk.columns.len());
+    for (col, val) in fk.columns.iter().zip(&fk.values) {
+        let lit = match val {
+            Value::Null => return Err("FK filter values must not be null".into()),
+            Value::Bool(b) => match d {
+                Dialect::Postgres => {
+                    if *b {
+                        "TRUE"
+                    } else {
+                        "FALSE"
+                    }
+                }
+                _ => {
+                    if *b {
+                        "1"
+                    } else {
+                        "0"
+                    }
+                }
+            }
+            .to_string(),
+            Value::Number(n) => n.to_string(),
+            Value::String(s) => {
+                let esc = match d {
+                    Dialect::MySql => s.replace('\\', "\\\\").replace('\'', "''"),
+                    _ => s.replace('\'', "''"),
+                };
+                format!("'{esc}'")
+            }
+            _ => return Err("FK filter values must be scalar".into()),
+        };
+        parts.push(format!("{} = {}", quote_ident(col, d), lit));
+    }
+    Ok(parts.join(" AND "))
+}
+
+/// Group (constraint, local_col, ref_col, ref_table, ref_schema) rows into a
+/// local-column -> FkRef map. Rows must arrive ordered within each constraint.
+fn fk_map(
+    entries: Vec<(String, String, String, String, String)>,
+    d: Dialect,
+) -> HashMap<String, FkRef> {
+    let mut groups: Vec<(String, String, String, Vec<(String, String)>)> = Vec::new();
+    for (cname, local, refc, reft, refs) in entries {
+        match groups.iter_mut().find(|g| g.0 == cname) {
+            Some(g) => g.3.push((local, refc)),
+            None => groups.push((cname, reft, refs, vec![(local, refc)])),
+        }
+    }
+    let mut out = HashMap::new();
+    for (_, reft, refs, pairs) in groups {
+        let (locals, refcols): (Vec<_>, Vec<_>) = pairs.into_iter().unzip();
+        let (schema, database) = match d {
+            Dialect::Postgres | Dialect::Sqlite => (Some(refs), None),
+            Dialect::MySql => (None, Some(refs)),
+        };
+        let shell = FkRef {
+            table: reft,
+            schema,
+            database,
+            local_columns: locals.clone(),
+            ref_columns: refcols,
+        };
+        for lc in locals {
+            out.insert(lc, shell.clone());
+        }
+    }
+    out
+}
+
+fn attach_fks(cols: &mut [ColumnMeta], map: &HashMap<String, FkRef>) {
+    for c in cols {
+        if let Some(f) = map.get(&c.name) {
+            c.fk = Some(f.clone());
         }
     }
 }
@@ -406,15 +626,24 @@ fn build_select(req: &QueryRequest, d: Dialect) -> Result<(String, Option<u64>),
     let table_ref = format!("{schema_part}{}", quote_ident(&req.table, d));
     let mut sql = format!("SELECT * FROM {table_ref}");
 
+    let mut conds: Vec<String> = Vec::new();
+    if let Some(f) = &req.fk {
+        conds.push(format!("({})", fk_predicate(f, d)?));
+    }
     let filter = req.filter.trim();
     if !filter.is_empty() {
-        let where_sql = if filter.len() >= 5 && filter[..5].eq_ignore_ascii_case("WHERE") {
-            filter.to_string()
+        let body = if filter.len() >= 5 && filter[..5].eq_ignore_ascii_case("WHERE") {
+            filter[5..].trim()
         } else {
-            format!("WHERE {filter}")
+            filter
         };
-        sql.push(' ');
-        sql.push_str(&where_sql);
+        if !body.is_empty() {
+            conds.push(format!("({body})"));
+        }
+    }
+    if !conds.is_empty() {
+        sql.push_str(" WHERE ");
+        sql.push_str(&conds.join(" AND "));
     }
 
     if !req.sort.is_empty() {
@@ -552,6 +781,7 @@ fn cols_from_row(cols: &[impl sqlx::Column]) -> Vec<ColumnMeta> {
             data_type: String::new(),
             nullable: true,
             primary_key: false,
+            fk: None,
         })
         .collect()
 }
@@ -686,3 +916,106 @@ macro_rules! decode_impl {
 decode_impl!(decode_pg, sqlx::postgres::PgRow);
 decode_impl!(decode_my, sqlx::mysql::MySqlRow);
 decode_impl!(decode_sl, sqlx::sqlite::SqliteRow);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fk(vals: Vec<serde_json::Value>) -> FkFilter {
+        FkFilter {
+            columns: vec!["id".into()],
+            values: vals,
+        }
+    }
+
+    #[test]
+    fn fk_predicate_escapes_mysql_backslashes() {
+        let p = fk_predicate(&fk(vec![serde_json::json!("a\\b")]), Dialect::MySql).unwrap();
+        assert_eq!(p, "`id` = 'a\\\\b'");
+    }
+
+    #[test]
+    fn fk_predicate_quotes_strings_and_numbers() {
+        let p = fk_predicate(&fk(vec![serde_json::json!("o'brien")]), Dialect::Postgres).unwrap();
+        assert_eq!(p, "\"id\" = 'o''brien'");
+        let p = fk_predicate(&fk(vec![serde_json::json!(42)]), Dialect::Sqlite).unwrap();
+        assert_eq!(p, "\"id\" = 42");
+    }
+
+    #[test]
+    fn fk_predicate_rejects_null_and_objects() {
+        assert!(fk_predicate(&fk(vec![serde_json::Value::Null]), Dialect::Postgres).is_err());
+        assert!(fk_predicate(&fk(vec![serde_json::json!({"k": 1})]), Dialect::Postgres).is_err());
+    }
+
+    #[test]
+    fn build_select_ands_fk_with_filter() {
+        let req = QueryRequest {
+            connection_id: "c".into(),
+            database: None,
+            schema: None,
+            table: "t".into(),
+            page: 1,
+            page_size: None,
+            sort: vec![],
+            filter: "active = true".into(),
+            fk: Some(fk(vec![serde_json::json!("x")])),
+        };
+        let (sql, _) = build_select(&req, Dialect::Postgres).unwrap();
+        assert_eq!(
+            sql,
+            r#"SELECT * FROM "t" WHERE ("id" = 'x') AND (active = true)"#
+        );
+        let (sql, _) = build_select(
+            &QueryRequest {
+                filter: String::new(),
+                ..req
+            },
+            Dialect::Postgres,
+        )
+        .unwrap();
+        assert_eq!(sql, r#"SELECT * FROM "t" WHERE ("id" = 'x')"#);
+    }
+
+    #[tokio::test]
+    async fn sqlite_metadata_includes_fk() {
+        let path = std::env::temp_dir().join(format!("ymdb_fk_meta_{}.sqlite", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let opts = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(&path)
+            .create_if_missing(true);
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(opts)
+            .await
+            .expect("sqlite pool");
+        sqlx::query("CREATE TABLE users (id INTEGER PRIMARY KEY)")
+            .execute(&pool)
+            .await
+            .expect("ddl users");
+        sqlx::query(
+            "CREATE TABLE posts (id INTEGER PRIMARY KEY, user_id INTEGER REFERENCES users(id))",
+        )
+        .execute(&pool)
+        .await
+        .expect("ddl posts");
+
+        let cols = get_table_metadata(&DbPool::Sqlite(pool.clone()), None, None, "posts")
+            .await
+            .expect("meta");
+        let fk = cols
+            .iter()
+            .find(|c| c.name == "user_id")
+            .and_then(|c| c.fk.as_ref())
+            .expect("user_id fk");
+        assert_eq!(fk.table, "users");
+        assert_eq!(fk.schema.as_deref(), Some("main"));
+        assert!(fk.database.is_none());
+        assert_eq!(fk.local_columns, vec!["user_id".to_string()]);
+        assert_eq!(fk.ref_columns, vec!["id".to_string()]);
+        assert!(cols.iter().find(|c| c.name == "id").unwrap().fk.is_none());
+
+        drop(pool);
+        let _ = std::fs::remove_file(&path);
+    }
+}

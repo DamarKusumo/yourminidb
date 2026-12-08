@@ -197,6 +197,7 @@ async fn e2e_postgres_connect_query_backup_restore() {
             desc: false,
         }],
         filter: "active = true".into(),
+        fk: None,
     };
     let res = commands::query_table_data(app.state::<SharedState>(), q)
         .await
@@ -422,6 +423,7 @@ async fn e2e_mysql_connect_query_backup_restore() {
             desc: true,
         }],
         filter: String::new(),
+        fk: None,
     };
     let res = commands::query_table_data(app.state::<SharedState>(), q)
         .await
@@ -586,6 +588,7 @@ async fn e2e_sqlite_connect_query_backup() {
             desc: false,
         }],
         filter: "ok = 1".into(),
+        fk: None,
     };
     let res = commands::query_table_data(app.state::<SharedState>(), q)
         .await
@@ -641,6 +644,7 @@ async fn e2e_sqlite_connect_query_backup() {
         page_size: None,
         sort: vec![],
         filter: String::new(),
+        fk: None,
     };
     let res2 = commands::query_table_data(app.state::<SharedState>(), q2)
         .await
