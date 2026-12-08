@@ -288,6 +288,17 @@ pub async fn cancel_backup_restore_job(
     cancel_job(state.inner().clone(), &job_id).await
 }
 
+// ---- CSV import ----
+
+#[tauri::command]
+pub async fn start_import_csv<R: tauri::Runtime>(
+    app: AppHandle<R>,
+    state: tauri::State<'_, SharedState>,
+    req: crate::import::ImportCsvRequest,
+) -> Result<StartedJob, String> {
+    crate::import::start_import_csv(app, state.inner().clone(), req).await
+}
+
 // ---- persistence ----
 
 async fn persist(state: &SharedState) -> Result<(), String> {

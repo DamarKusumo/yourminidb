@@ -768,6 +768,8 @@ pub async fn cancel_job(state: SharedState, job_id: &str) -> Result<(), String> 
         Ok(())
     } else if sqlite_cancels().lock().unwrap().contains_key(job_id) {
         Ok(())
+    } else if crate::import::try_cancel_import(job_id) {
+        Ok(())
     } else {
         Err("Job not found or already finished".into())
     }

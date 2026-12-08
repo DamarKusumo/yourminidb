@@ -3,6 +3,7 @@ mod commands;
 mod db;
 #[cfg(test)]
 mod e2e;
+mod import;
 mod state;
 
 use state::*;
@@ -66,6 +67,7 @@ pub fn command_handler<R: tauri::Runtime>() -> tauri::Builder<R> {
         commands::preview_backup_command,
         commands::start_backup_restore_job,
         commands::cancel_backup_restore_job,
+        commands::start_import_csv,
     ])
 }
 
