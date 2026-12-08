@@ -168,15 +168,24 @@ export default function Sidebar({
             onMenu={openMenu}
             onContextMenu={(e) =>
               openMenu(e, [
-                { label: "Edit", onClick: () => onEdit(conn) },
+                { label: "Edit connection", onClick: () => onEdit(conn) },
                 {
-                  label: "Delete",
+                  label: "Delete connection",
                   danger: true,
                   onClick: () => {
                     if (confirm(`Delete connection “${conn.name}”?`)) void onDelete(conn.id);
                   },
                 },
-                { label: "Refresh", onClick: () => void onRefresh() },
+                {
+                  label: "Refresh",
+                  onClick: () => {
+                    void onRefresh();
+                    // Also re-fetch the connection's subtree (only when connected —
+                    // load() caches [] on error, which would block first expand).
+                    if (connectedIds.has(conn.id))
+                      void load(`dbs:${conn.id}`, () => api.listDatabases(conn.id));
+                  },
+                },
                 {
                   label: "Backup…",
                   onClick: () => onBackup({ tab: connBackupTab(conn), mode: "backup" }),
