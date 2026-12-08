@@ -251,3 +251,21 @@ export interface JobExit {
   code: number | null;
   success: boolean;
 }
+
+// ---- CSV import (mirror Rust import.rs field-for-field) ----
+
+export interface MappingEntry {
+  file_index: number;
+  column: string;
+}
+
+export interface ImportCsvRequest {
+  connection_id: string;
+  database: string | null;
+  schema: string | null;
+  table: string;
+  file_path: string;
+  delimiter: string;
+  has_header: boolean;
+  mapping: MappingEntry[];
+}

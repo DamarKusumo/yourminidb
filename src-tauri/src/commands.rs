@@ -345,6 +345,16 @@ pub async fn start_import_csv<R: tauri::Runtime>(
     crate::import::start_import_csv(app, state.inner().clone(), req).await
 }
 
+/// First CSV record's fields for the mapping UI (streaming peek, no full read).
+#[tauri::command]
+pub async fn peek_csv(
+    file_path: String,
+    delimiter: String,
+    has_header: bool,
+) -> Result<Vec<String>, String> {
+    crate::import::peek_csv(&file_path, &delimiter, has_header)
+}
+
 // ---- persistence ----
 
 async fn persist(state: &SharedState) -> Result<(), String> {

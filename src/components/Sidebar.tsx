@@ -21,6 +21,7 @@ interface Props {
   onDelete: (id: string) => Promise<void>;
   onBackup: (req: BackupRequest) => void;
   onExecSql: (conn: SavedConnection, db: string | undefined, sc: string | undefined) => void;
+  onImportCsv: (tab: OpenTab) => void;
 }
 
 interface TreeState {
@@ -39,6 +40,7 @@ export default function Sidebar({
   onDelete,
   onBackup,
   onExecSql,
+  onImportCsv,
 }: Props) {
   const [tree, setTree] = useState<TreeState>({ expanded: new Set(), nodes: {} });
   const [busy, setBusy] = useState<string | null>(null);
@@ -112,6 +114,25 @@ export default function Sidebar({
     });
   };
 
+  const importTable = (
+    conn: SavedConnection,
+    database: string | undefined,
+    schema: string | undefined,
+    table: string,
+  ) => {
+    const sc =
+      schema ?? (conn.db_type === "postgres" ? "public" : conn.db_type === "sqlite" ? "main" : undefined);
+    onImportCsv({
+      key: `${conn.id}::${database ?? ""}::${sc ?? ""}::${table}`,
+      connectionId: conn.id,
+      connectionName: conn.name,
+      database: database ?? (conn.database || undefined),
+      schema: sc,
+      table,
+      level: "table",
+    });
+  };
+
   const openMenu = (e: React.MouseEvent, items: MenuItem[]) => {
     e.preventDefault();
     setMenu({ x: e.clientX, y: e.clientY, items });
@@ -168,6 +189,7 @@ export default function Sidebar({
             onBackup={onBackup}
             onBackupTable={backupTable}
             onExecSql={onExecSql}
+            onImportTable={importTable}
             onMenu={openMenu}
             onContextMenu={(e) =>
               openMenu(e, [
@@ -228,6 +250,7 @@ function ConnectionNode({
   onBackup,
   onBackupTable,
   onExecSql,
+  onImportTable,
   onMenu,
   onContextMenu,
 }: {
@@ -255,6 +278,7 @@ function ConnectionNode({
     mode: "backup" | "restore",
   ) => void;
   onExecSql: (conn: SavedConnection, db: string | undefined, sc: string | undefined) => void;
+  onImportTable: (conn: SavedConnection, db: string | undefined, sc: string | undefined, table: string) => void;
   onMenu: (e: React.MouseEvent, items: MenuItem[]) => void;
   onContextMenu: (e: React.MouseEvent) => void;
 }) {
@@ -302,6 +326,7 @@ function ConnectionNode({
                 onBackup={onBackup}
                 onBackupTable={onBackupTable}
                 onExecSql={onExecSql}
+                onImportTable={onImportTable}
                 onMenu={onMenu}
               />
             ))}
@@ -324,6 +349,7 @@ function DatabaseNode({
   onBackup,
   onBackupTable,
   onExecSql,
+  onImportTable,
   onMenu,
 }: {
   conn: SavedConnection;
@@ -349,6 +375,7 @@ function DatabaseNode({
     mode: "backup" | "restore",
   ) => void;
   onExecSql: (conn: SavedConnection, db: string | undefined, sc: string | undefined) => void;
+  onImportTable: (conn: SavedConnection, db: string | undefined, sc: string | undefined, table: string) => void;
   onMenu: (e: React.MouseEvent, items: MenuItem[]) => void;
 }) {
   // PG: expand to schemas; MySQL/SQLite: expand to tables
@@ -419,6 +446,7 @@ function DatabaseNode({
                 onBackup={onBackup}
                 onBackupTable={onBackupTable}
                 onExecSql={onExecSql}
+                onImportTable={onImportTable}
                 onMenu={onMenu}
               />
             );
@@ -435,6 +463,7 @@ function DatabaseNode({
               onOpenTable={onOpenTable}
               onBackupTable={onBackupTable}
               onExecSql={onExecSql}
+              onImportTable={onImportTable}
               onMenu={onMenu}
             />
           );
@@ -456,6 +485,7 @@ function SchemaNode({
   onBackup,
   onBackupTable,
   onExecSql,
+  onImportTable,
   onMenu,
 }: {
   conn: SavedConnection;
@@ -481,6 +511,7 @@ function SchemaNode({
     mode: "backup" | "restore",
   ) => void;
   onExecSql: (conn: SavedConnection, db: string | undefined, sc: string | undefined) => void;
+  onImportTable: (conn: SavedConnection, db: string | undefined, sc: string | undefined, table: string) => void;
   onMenu: (e: React.MouseEvent, items: MenuItem[]) => void;
 }) {
   const key = `tb:${conn.id}:${db}:${schema}`;
@@ -536,6 +567,7 @@ function SchemaNode({
             onOpenTable={onOpenTable}
             onBackupTable={onBackupTable}
             onExecSql={onExecSql}
+            onImportTable={onImportTable}
             onMenu={onMenu}
           />
         ))}
@@ -552,6 +584,7 @@ function TableLeaf({
   onOpenTable,
   onBackupTable,
   onExecSql,
+  onImportTable,
   onMenu,
 }: {
   conn: SavedConnection;
@@ -573,6 +606,7 @@ function TableLeaf({
     mode: "backup" | "restore",
   ) => void;
   onExecSql: (conn: SavedConnection, db: string | undefined, sc: string | undefined) => void;
+  onImportTable: (conn: SavedConnection, db: string | undefined, sc: string | undefined, table: string) => void;
   onMenu: (e: React.MouseEvent, items: MenuItem[]) => void;
 }) {
   return (
@@ -592,6 +626,10 @@ function TableLeaf({
             onClick: () => onBackupTable(conn, db, schema, table.name, "restore"),
           },
           { label: "Execute SQL file…", onClick: () => onExecSql(conn, db, schema) },
+          {
+            label: "Import CSV…",
+            onClick: () => onImportTable(conn, db, schema, table.name),
+          },
         ])
       }
       title="Click to open"

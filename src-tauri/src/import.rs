@@ -81,6 +81,28 @@ fn map_record(req: &ImportCsvRequest, row_no: u64, rec: &csv::StringRecord) -> R
     Ok(vals)
 }
 
+/// Read ONLY the first CSV record (streaming — never loads the whole file)
+/// and return its fields as column names for the mapping UI.
+/// `has_header=false` → no names to peek, returns empty.
+pub fn peek_csv(file_path: &str, delimiter: &str, has_header: bool) -> Result<Vec<String>, String> {
+    if !has_header {
+        return Ok(Vec::new());
+    }
+    if delimiter.len() != 1 {
+        return Err("Delimiter must be exactly 1 character".into());
+    }
+    let file = std::fs::File::open(file_path).map_err(|e| format!("open {file_path}: {e}"))?;
+    let mut rdr = csv::ReaderBuilder::new()
+        .has_headers(false)
+        .delimiter(delimiter.as_bytes()[0])
+        .from_reader(file);
+    match rdr.records().next() {
+        Some(Ok(rec)) => Ok(rec.iter().map(|s| s.to_string()).collect()),
+        Some(Err(e)) => Err(format!("peek {file_path}: {e}")),
+        None => Ok(Vec::new()),
+    }
+}
+
 /// Run the import to completion: one transaction, commit on success,
 /// rollback (drop) on any error or cancel. Returns rows inserted.
 #[cfg(test)]
@@ -304,6 +326,18 @@ mod tests {
         let path = std::env::temp_dir().join(format!("ymdb_import_{}.csv", uuid::Uuid::new_v4()));
         std::fs::write(&path, content).unwrap();
         path.display().to_string()
+    }
+
+    #[test]
+    fn peek_csv_returns_first_record_fields() {
+        let path = temp_csv("id,name\n1,alice\n2,bob\n");
+        assert_eq!(peek_csv(&path, ",", true).unwrap(), vec!["id", "name"]);
+        // No header → nothing to peek
+        assert!(peek_csv(&path, ",", false).unwrap().is_empty());
+        // Missing file → Err
+        let missing = std::env::temp_dir().join("ymdb_peek_missing.csv");
+        let _ = std::fs::remove_file(&missing);
+        assert!(peek_csv(&missing.display().to_string(), ",", true).is_err());
     }
 
     #[tokio::test]

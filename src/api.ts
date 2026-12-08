@@ -4,6 +4,7 @@ import type {
   BackupJobSpec,
   ColumnMeta,
   ConnectionConfig,
+  ImportCsvRequest,
   JobExit,
   JobLog,
   PropItem,
@@ -69,6 +70,11 @@ export const api = {
     invoke<StartedJob>("start_backup_restore_job", { password, spec }),
   cancelBackupRestoreJob: (jobId: string) =>
     invoke<void>("cancel_backup_restore_job", { jobId }),
+
+  peekCsv: (filePath: string, delimiter: string, hasHeader: boolean) =>
+    invoke<string[]>("peek_csv", { filePath, delimiter, hasHeader }),
+  startImportCsv: (req: ImportCsvRequest) =>
+    invoke<StartedJob>("start_import_csv", { req }),
 };
 
 export function onJobLog(cb: (log: JobLog) => void): Promise<UnlistenFn> {

@@ -70,6 +70,7 @@ pub fn command_handler<R: tauri::Runtime>() -> tauri::Builder<R> {
         commands::start_backup_restore_job,
         commands::cancel_backup_restore_job,
         commands::start_import_csv,
+        commands::peek_csv,
     ])
 }
 

@@ -9,6 +9,7 @@ import ConnectionDialog from "./components/ConnectionDialog";
 import SettingsModal from "./components/SettingsModal";
 import BackupModal from "./components/BackupModal";
 import JobDialog from "./components/JobDialog";
+import ImportCsvDialog from "./components/ImportCsvDialog";
 
 export default function App() {
   const [connections, setConnections] = useState<SavedConnection[]>([]);
@@ -25,6 +26,7 @@ export default function App() {
     schema?: string;
     inputPath: string;
   } | null>(null);
+  const [importTab, setImportTab] = useState<OpenTab | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const refreshConnections = useCallback(async () => {
@@ -171,6 +173,7 @@ export default function App() {
           }}
           onBackup={setBackupReq}
           onExecSql={execSqlFile}
+          onImportCsv={setImportTab}
         />
 
         <main className="flex min-w-0 flex-1 flex-col">
@@ -282,6 +285,14 @@ export default function App() {
           schema={execReq.schema}
           inputPath={execReq.inputPath}
           onClose={() => setExecReq(null)}
+          onError={setError}
+        />
+      )}
+
+      {importTab && (
+        <ImportCsvDialog
+          tab={importTab}
+          onClose={() => setImportTab(null)}
           onError={setError}
         />
       )}
