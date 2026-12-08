@@ -29,3 +29,6 @@ src-tauri/gen
 *.sw?
 .e2e-bin/
 .e2e-out/
+
+# SDD workspace
+.superpowers/
