@@ -146,3 +146,18 @@ pub fn load_disk_config(dir: &PathBuf) -> DiskConfig {
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_default()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Regression: without keyring's `windows-native` feature the crate silently
+    /// falls back to its in-memory mock store on Windows — saves succeed but the
+    /// password is gone after restart. This only compiles when the native
+    /// backend (keyring::windows) is built in; the mock has no such module.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn keyring_uses_windows_native_backend() {
+        let _ = keyring::windows::default_credential_builder();
+    }
+}

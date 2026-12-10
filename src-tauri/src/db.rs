@@ -520,7 +520,7 @@ pub async fn get_table_metadata(
                    ON kcu2.constraint_name = rc.unique_constraint_name \
                   AND kcu2.constraint_schema = rc.unique_constraint_schema \
                   AND kcu2.ordinal_position = kcu.position_in_unique_constraint \
-                 WHERE rc.constraint_schema = $1 AND rc.table_name = $2 \
+                 WHERE kcu.table_schema = $1 AND kcu.table_name = $2 \
                  ORDER BY kcu.constraint_name, kcu.ordinal_position",
             )
             .bind(schema)
@@ -599,7 +599,7 @@ pub async fn get_table_metadata(
                  JOIN information_schema.key_column_usage kcu \
                    ON kcu.constraint_name = rc.constraint_name \
                   AND kcu.constraint_schema = rc.constraint_schema \
-                 WHERE rc.table_schema = ? AND rc.table_name = ? \
+                 WHERE kcu.table_schema = ? AND kcu.table_name = ? \
                  ORDER BY kcu.constraint_name, kcu.ordinal_position"
             } else {
                 "SELECT CAST(kcu.constraint_name AS CHAR) AS constraint_name, \
@@ -611,7 +611,7 @@ pub async fn get_table_metadata(
                  JOIN information_schema.key_column_usage kcu \
                    ON kcu.constraint_name = rc.constraint_name \
                   AND kcu.constraint_schema = rc.constraint_schema \
-                 WHERE rc.table_schema = DATABASE() AND rc.table_name = ? \
+                 WHERE kcu.table_schema = DATABASE() AND kcu.table_name = ? \
                  ORDER BY kcu.constraint_name, kcu.ordinal_position"
             };
             let fk_rows = if let Some(db) = db {

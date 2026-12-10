@@ -370,6 +370,42 @@ async fn e2e_postgres_connect_query_backup_restore() {
         .ok();
 }
 
+/// Regression: PostgreSQL's information_schema.referential_constraints has no
+/// table_name column (that's MySQL's schema) — FK metadata must scope through
+/// key_column_usage, or opening any table fails with
+/// "column rc.table_name does not exist".
+#[tokio::test]
+async fn e2e_postgres_table_metadata_fk() {
+    let pool = build_pool(&pg_cfg("pg-fk")).await.expect("pool");
+    let DbPool::Postgres(p) = &pool else {
+        panic!("expected postgres pool");
+    };
+    let _ = sqlx::query("DROP TABLE IF EXISTS app.e2e_fk_probe")
+        .execute(p)
+        .await;
+    sqlx::query(
+        "CREATE TABLE app.e2e_fk_probe (id int PRIMARY KEY, user_id int REFERENCES app.users(id))",
+    )
+    .execute(p)
+    .await
+    .expect("create probe");
+    let cols = get_table_metadata(&pool, Some("testdb"), Some("app"), "e2e_fk_probe")
+        .await
+        .expect("metadata");
+    let fk = cols
+        .iter()
+        .find(|c| c.name == "user_id")
+        .and_then(|c| c.fk.as_ref())
+        .expect("user_id FK metadata");
+    assert_eq!(fk.table, "users");
+    assert_eq!(fk.schema.as_deref(), Some("app"));
+    assert_eq!(fk.local_columns, vec!["user_id".to_string()]);
+    assert_eq!(fk.ref_columns, vec!["id".to_string()]);
+    let _ = sqlx::query("DROP TABLE app.e2e_fk_probe")
+        .execute(p)
+        .await;
+}
+
 #[tokio::test]
 async fn e2e_mysql_connect_query_backup_restore() {
     let app = test_app().await;

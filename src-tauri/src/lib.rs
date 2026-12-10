@@ -48,7 +48,9 @@ pub fn init_app_state<R: tauri::Runtime>(app: &mut tauri::App<R>) {
 }
 
 pub fn command_handler<R: tauri::Runtime>() -> tauri::Builder<R> {
-    tauri::Builder::<R>::new().invoke_handler(tauri::generate_handler![
+    tauri::Builder::<R>::new()
+        .plugin(tauri_plugin_wdio::init())
+        .invoke_handler(tauri::generate_handler![
         commands::list_connections,
         commands::save_connection,
         commands::delete_connection,
