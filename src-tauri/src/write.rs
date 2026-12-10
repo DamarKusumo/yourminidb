@@ -1,6 +1,6 @@
 //! Row write operations (insert/update/delete) — SQL preview + transactional apply.
 
-use crate::state::{quote_ident, Dialect};
+use crate::state::{quote_ident, DbPool, Dialect};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -136,10 +136,177 @@ pub fn preview_sql(d: Dialect, table_ref: &str, ops: &[RowOp]) -> Result<Vec<Str
     Ok(out)
 }
 
+/// Typed bind: native types per JSON kind; bool → 0/1 integer on MySQL
+/// (strict mode rejects the string 'true'; spec Decisions §4).
+macro_rules! bind_val {
+    ($args:expr, $v:expr, $to_bool:expr) => {
+        match $v {
+            serde_json::Value::Null => {
+                $args.push_bind(Option::<String>::None);
+            }
+            serde_json::Value::Bool(b) => {
+                $args.push_bind(($to_bool)(*b));
+            }
+            serde_json::Value::Number(n) => {
+                if let Some(i) = n.as_i64() {
+                    $args.push_bind(i);
+                } else if let Some(u) = n.as_u64() {
+                    $args.push_bind(u.min(i64::MAX as u64) as i64);
+                } else {
+                    $args.push_bind(n.as_f64().unwrap_or(0.0));
+                }
+            }
+            serde_json::Value::String(s) => {
+                $args.push_bind(s.clone());
+            }
+            other => {
+                $args.push_bind(other.to_string());
+            }
+        }
+    };
+}
+
+/// Apply ops in ONE transaction: commit all, or roll back all (spec).
+/// `dry_run` never reaches here — `write_rows` returns after preview.
+pub async fn write_rows(pool: &DbPool, req: &WriteRowsRequest) -> Result<WriteRowsResult, String> {
+    let d = pool.dialect();
+    let tr = table_ref(
+        req.database.as_deref(),
+        req.schema.as_deref(),
+        &req.table,
+        d,
+    )?;
+    let sql = preview_sql(d, &tr, &req.ops)?;
+    if req.dry_run {
+        return Ok(WriteRowsResult {
+            sql,
+            rows_affected: vec![],
+            warnings: vec![],
+        });
+    }
+
+    // Macro (not a generic fn) because sqlx QueryBuilder needs concrete DB
+    // types — same constraint documented on import_via! in import.rs.
+    macro_rules! apply_via {
+        ($p:expr, $to_bool:expr) => {{
+            let mut tx = $p.begin().await.map_err(|e| e.to_string())?;
+            let mut rows_affected: Vec<u64> = Vec::new();
+            for (i, op) in req.ops.iter().enumerate() {
+                let exec = match op {
+                    RowOp::Insert { values } => {
+                        let col_list: String = values
+                            .keys()
+                            .map(|c| quote_ident(c, d))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        let mut qb =
+                            sqlx::QueryBuilder::new(format!("INSERT INTO {tr} ({col_list}) "));
+                        qb.push_values(std::iter::once(values), |mut row, vals| {
+                            for (_c, v) in vals {
+                                bind_val!(row, v, $to_bool);
+                            }
+                        });
+                        qb.build().execute(&mut *tx).await
+                    }
+                    RowOp::Update { where_, set } => {
+                        // Locals declared before qb: QueryBuilder::push borrows
+                        // &'a str until build(), so fragments must outlive qb.
+                        let set_pref: Vec<String> = set
+                            .keys()
+                            .map(|c| format!("{} = ", quote_ident(c, d)))
+                            .collect();
+                        let w_null: Vec<String> = where_
+                            .keys()
+                            .map(|c| format!("{} IS NULL", quote_ident(c, d)))
+                            .collect();
+                        let w_eq: Vec<String> = where_
+                            .keys()
+                            .map(|c| format!("{} = ", quote_ident(c, d)))
+                            .collect();
+                        let mut qb = sqlx::QueryBuilder::new(format!("UPDATE {tr} SET "));
+                        for (j, (_c, v)) in set.iter().enumerate() {
+                            if j > 0 {
+                                qb.push(", ");
+                            }
+                            qb.push(set_pref[j].as_str());
+                            bind_val!(qb, v, $to_bool);
+                        }
+                        qb.push(" WHERE ");
+                        for (j, (_c, v)) in where_.iter().enumerate() {
+                            if j > 0 {
+                                qb.push(" AND ");
+                            }
+                            if v.is_null() {
+                                qb.push(w_null[j].as_str());
+                            } else {
+                                qb.push(w_eq[j].as_str());
+                                bind_val!(qb, v, $to_bool);
+                            }
+                        }
+                        qb.build().execute(&mut *tx).await
+                    }
+                    RowOp::Delete { where_ } => {
+                        let w_null: Vec<String> = where_
+                            .keys()
+                            .map(|c| format!("{} IS NULL", quote_ident(c, d)))
+                            .collect();
+                        let w_eq: Vec<String> = where_
+                            .keys()
+                            .map(|c| format!("{} = ", quote_ident(c, d)))
+                            .collect();
+                        let mut qb = sqlx::QueryBuilder::new(format!("DELETE FROM {tr} WHERE "));
+                        for (j, (_c, v)) in where_.iter().enumerate() {
+                            if j > 0 {
+                                qb.push(" AND ");
+                            }
+                            if v.is_null() {
+                                qb.push(w_null[j].as_str());
+                            } else {
+                                qb.push(w_eq[j].as_str());
+                                bind_val!(qb, v, $to_bool);
+                            }
+                        }
+                        qb.build().execute(&mut *tx).await
+                    }
+                };
+                let res = exec.map_err(|e| format!("op {}: {e}", i + 1))?;
+                rows_affected.push(res.rows_affected());
+            }
+            let mut warnings = Vec::new();
+            for (i, (op, ra)) in req.ops.iter().zip(rows_affected.iter()).enumerate() {
+                if matches!(op, RowOp::Update { .. } | RowOp::Delete { .. }) {
+                    if *ra == 0 {
+                        warnings.push(format!(
+                            "op {}: no rows matched (row modified or deleted elsewhere?)",
+                            i + 1
+                        ));
+                    } else if *ra > 1 {
+                        warnings.push(format!(
+                            "op {}: {ra} rows affected — table may contain duplicates",
+                            i + 1
+                        ));
+                    }
+                }
+            }
+            tx.commit().await.map_err(|e| e.to_string())?;
+            Ok(WriteRowsResult {
+                sql,
+                rows_affected,
+                warnings,
+            })
+        }};
+    }
+    match pool {
+        DbPool::Postgres(p) => apply_via!(p, |b: bool| b),
+        DbPool::MySql(p) => apply_via!(p, |b: bool| if b { 1u8 } else { 0u8 }),
+        DbPool::Sqlite(p) => apply_via!(p, |b: bool| b),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::Dialect;
+    use crate::state::{DbPool, Dialect};
 
     fn m(pairs: Vec<(&str, serde_json::Value)>) -> serde_json::Map<String, serde_json::Value> {
         pairs.into_iter().map(|(k, v)| (k.into(), v)).collect()
@@ -205,5 +372,132 @@ mod tests {
         assert_eq!(table_ref(None, Some("s"), "t", Dialect::Postgres).unwrap(), r#""s"."t""#);
         assert_eq!(table_ref(Some("db"), None, "t", Dialect::MySql).unwrap(), "`db`.`t`");
         assert_eq!(table_ref(None, None, "t", Dialect::Sqlite).unwrap(), r#""t""#);
+    }
+
+    // ---- apply (write_rows) ----
+
+    async fn mem_pool() -> (sqlx::sqlite::SqlitePool, DbPool) {
+        let p = sqlx::sqlite::SqlitePoolOptions::new()
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::query(
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, total REAL, note TEXT, active INTEGER)",
+        )
+        .execute(&p)
+        .await
+        .unwrap();
+        let db = DbPool::Sqlite(p.clone());
+        (p, db)
+    }
+
+    fn req(table: &str, dry_run: bool, ops: Vec<RowOp>) -> WriteRowsRequest {
+        WriteRowsRequest {
+            connection_id: "c".into(),
+            database: None,
+            schema: None,
+            table: table.into(),
+            dry_run,
+            ops,
+        }
+    }
+
+    #[tokio::test]
+    async fn dry_run_returns_sql_without_writing() {
+        let (p, db) = mem_pool().await;
+        let r = write_rows(&db, &req("t", true, vec![RowOp::Insert {
+            values: m(vec![("note", serde_json::json!("x"))]),
+        }]))
+        .await
+        .unwrap();
+        assert_eq!(r.sql.len(), 1);
+        assert!(r.rows_affected.is_empty());
+        let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM t").fetch_one(&p).await.unwrap();
+        assert_eq!(n, 0);
+    }
+
+    #[tokio::test]
+    async fn apply_commits_batch() {
+        let (p, db) = mem_pool().await;
+        let ops = vec![
+            RowOp::Insert { values: m(vec![("id", serde_json::json!(1)), ("total", serde_json::json!(10.5))]) },
+            RowOp::Update {
+                where_: m(vec![("id", serde_json::json!(1))]),
+                set: m(vec![("total", serde_json::json!(20.25))]),
+            },
+            RowOp::Insert { values: m(vec![("id", serde_json::json!(2)), ("note", serde_json::json!("b"))]) },
+            RowOp::Delete { where_: m(vec![("id", serde_json::json!(2))]) },
+        ];
+        let r = write_rows(&db, &req("t", false, ops)).await.unwrap();
+        assert_eq!(r.rows_affected, vec![1, 1, 1, 1]);
+        let total: f64 = sqlx::query_scalar("SELECT total FROM t WHERE id = 1")
+            .fetch_one(&p)
+            .await
+            .unwrap();
+        assert_eq!(total, 20.25);
+        let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM t").fetch_one(&p).await.unwrap();
+        assert_eq!(n, 1);
+    }
+
+    #[tokio::test]
+    async fn apply_rolls_back_on_failing_op() {
+        let (p, db) = mem_pool().await;
+        // second insert violates PRIMARY KEY → first must be rolled back
+        let ops = vec![
+            RowOp::Insert { values: m(vec![("id", serde_json::json!(1))]) },
+            RowOp::Insert { values: m(vec![("id", serde_json::json!(1))]) },
+        ];
+        assert!(write_rows(&db, &req("t", false, ops)).await.is_err());
+        let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM t").fetch_one(&p).await.unwrap();
+        assert_eq!(n, 0);
+    }
+
+    #[tokio::test]
+    async fn warning_on_zero_rows_affected() {
+        let (_p, db) = mem_pool().await;
+        let r = write_rows(&db, &req("t", false, vec![RowOp::Update {
+            where_: m(vec![("id", serde_json::json!(999))]),
+            set: m(vec![("note", serde_json::json!("x"))]),
+        }]))
+        .await
+        .unwrap();
+        assert_eq!(r.rows_affected, vec![0]);
+        assert!(r.warnings.iter().any(|w| w.contains("no rows")), "{:?}", r.warnings);
+    }
+
+    #[tokio::test]
+    async fn warning_on_duplicate_row_match() {
+        let (p, db) = mem_pool().await;
+        sqlx::query("CREATE TABLE dup (a TEXT, b TEXT)").execute(&p).await.unwrap();
+        let ops = vec![
+            RowOp::Insert { values: m(vec![("a", serde_json::json!("x")), ("b", serde_json::json!("y"))]) },
+            RowOp::Insert { values: m(vec![("a", serde_json::json!("x")), ("b", serde_json::json!("y"))]) },
+            RowOp::Delete { where_: m(vec![("a", serde_json::json!("x")), ("b", serde_json::json!("y"))]) },
+        ];
+        let r = write_rows(&db, &req("dup", false, ops)).await.unwrap();
+        assert_eq!(r.rows_affected[2], 2);
+        assert!(r.warnings.iter().any(|w| w.contains("2 rows affected")), "{:?}", r.warnings);
+    }
+
+    #[tokio::test]
+    async fn update_with_null_where_matches() {
+        let (p, db) = mem_pool().await;
+        write_rows(&db, &req("t", false, vec![RowOp::Insert {
+            values: m(vec![("id", serde_json::json!(1)), ("note", serde_json::Value::Null)]),
+        }]))
+        .await
+        .unwrap();
+        let r = write_rows(&db, &req("t", false, vec![RowOp::Update {
+            where_: m(vec![("note", serde_json::Value::Null)]),
+            set: m(vec![("note", serde_json::json!("set"))]),
+        }]))
+        .await
+        .unwrap();
+        assert_eq!(r.rows_affected, vec![1]);
+        let note: String = sqlx::query_scalar("SELECT note FROM t WHERE id = 1")
+            .fetch_one(&p)
+            .await
+            .unwrap();
+        assert_eq!(note, "set");
     }
 }

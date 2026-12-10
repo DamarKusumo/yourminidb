@@ -220,6 +220,19 @@ pub async fn query_table_data(
 }
 
 #[tauri::command]
+pub async fn write_rows(
+    state: tauri::State<'_, SharedState>,
+    req: crate::write::WriteRowsRequest,
+) -> Result<crate::write::WriteRowsResult, String> {
+    let mgr = state.manager.read().await;
+    let pool = mgr
+        .pools
+        .get(&req.connection_id)
+        .ok_or_else(|| format!("Not connected: {}", req.connection_id))?;
+    crate::write::write_rows(pool, &req).await
+}
+
+#[tauri::command]
 pub async fn get_database_properties(
     state: tauri::State<'_, SharedState>,
     id: String,
