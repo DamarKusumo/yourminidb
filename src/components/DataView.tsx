@@ -7,14 +7,24 @@ import {
 } from "@tanstack/react-table";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { api } from "../api";
-import type { Cell, ColumnMeta, FkFilter, FkRef, OpenTab, SortCol } from "../types";
+import type {
+  Cell,
+  ColumnMeta,
+  FkFilter,
+  FkRef,
+  OpenTab,
+  RowOp,
+  SortCol,
+} from "../types";
 import {
   editGateReason,
   overlayRows,
   parseInput,
+  stagedToOps,
   type StagedMap,
 } from "../stagedEdits";
 import CellInspector, { cellToDisplay } from "./CellInspector";
+import WritePreviewModal from "./WritePreviewModal";
 
 /** Row shape: index + one Cell per column (column set is dynamic). */
 type RowData = Cell[];
@@ -60,6 +70,13 @@ export default function DataView({
   } | null>(null);
   const [selectedRow, setSelectedRow] = useState<string | null>(null);
   const newCountRef = useRef(0);
+  const [save, setSave] = useState<{
+    open: boolean;
+    ops: RowOp[];
+    sql: string[];
+    error: string | null;
+    busy: boolean;
+  } | null>(null);
 
   const gate = editGateReason(columns, tab.kind);
   /** Set on Escape so the blur handler doesn't commit the cancelled draft. */
@@ -237,7 +254,7 @@ export default function DataView({
   useEffect(() => {
     const h = (e: KeyboardEvent) => {
       if (e.key !== "Delete") return;
-      if (editing || !selectedRow || gate) return;
+      if (editing || !selectedRow || gate || save?.open) return;
       if (
         e.target instanceof HTMLInputElement ||
         e.target instanceof HTMLTextAreaElement
@@ -248,7 +265,53 @@ export default function DataView({
     window.addEventListener("keydown", h);
     return () => window.removeEventListener("keydown", h);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [editing, selectedRow, gate, staged, page, rows]);
+  }, [editing, selectedRow, gate, staged, page, rows, save?.open]);
+
+  /** Phase 1: dry-run to get the SQL, show the preview modal. */
+  const startSave = async () => {
+    const ops = stagedToOps(staged, columns);
+    if (!ops.length) {
+      setStaged(new Map()); // nothing real left (e.g. edits reverted to original)
+      return;
+    }
+    try {
+      const preview = await api.writeRows({
+        connection_id: tab.connectionId,
+        database: tab.database ?? null,
+        schema: tab.schema ?? null,
+        table: tab.table,
+        dry_run: true,
+        ops,
+      });
+      setSave({ open: true, ops, sql: preview.sql, error: null, busy: false });
+    } catch (e) {
+      setError(String(e));
+    }
+  };
+
+  /** Phase 2: apply in one transaction; staged kept on failure (rollback). */
+  const confirmSave = async () => {
+    if (!save) return;
+    const { ops } = save;
+    setSave((s) => (s ? { ...s, busy: true, error: null } : s));
+    try {
+      const res = await api.writeRows({
+        connection_id: tab.connectionId,
+        database: tab.database ?? null,
+        schema: tab.schema ?? null,
+        table: tab.table,
+        dry_run: false,
+        ops,
+      });
+      setStaged(new Map());
+      setSelectedRow(null);
+      setSave(null);
+      void fetchPage(page, allRows ? 0 : pageSize, sortCols, filter);
+      if (res.warnings.length) setError(res.warnings.join("\n"));
+    } catch (e) {
+      setSave((s) => (s ? { ...s, busy: false, error: String(e) } : s));
+    }
+  };
 
   const applySort = (next: SortingState) => {
     setSorting(next);
@@ -424,6 +487,14 @@ export default function DataView({
             title="Refresh"
           >
             ↻
+          </button>
+          <button
+            className="rounded border border-emerald-800 bg-emerald-900/40 px-2 py-1 text-emerald-300 hover:bg-emerald-900/70 disabled:opacity-40"
+            disabled={!staged.size || !!gate}
+            onClick={() => void startSave()}
+            title={gate ?? "Preview SQL and commit staged changes"}
+          >
+            Save…
           </button>
           <button
             className="rounded border border-zinc-700 px-2 py-1 text-zinc-300 hover:bg-zinc-800 disabled:opacity-40"
@@ -675,6 +746,17 @@ export default function DataView({
           column={inspector.col}
           cell={inspector.cell}
           onClose={() => setInspector(null)}
+        />
+      )}
+
+      {save?.open && (
+        <WritePreviewModal
+          sql={save.sql}
+          warnings={[]}
+          error={save.error}
+          busy={save.busy}
+          onConfirm={() => void confirmSave()}
+          onCancel={() => setSave(null)}
         />
       )}
     </div>
