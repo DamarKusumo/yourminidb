@@ -58,6 +58,8 @@ export default function DataView({
     colIdx: number;
     draft: string;
   } | null>(null);
+  const [selectedRow, setSelectedRow] = useState<string | null>(null);
+  const newCountRef = useRef(0);
 
   const gate = editGateReason(columns, tab.kind);
   /** Set on Escape so the blur handler doesn't commit the cancelled draft. */
@@ -137,7 +139,21 @@ export default function DataView({
       const next = new Map(prev);
       const entry = next.get(rowKey);
       if (entry?.kind === "insert") {
+        // Never-committed empty cell stays omitted → DB default applies.
+        if (v === null && !(col.name in entry.changes)) return next;
         next.set(rowKey, { ...entry, changes: { ...entry.changes, [col.name]: v } });
+        // Committing one row drops other untouched pending inserts.
+        for (const k of [...next.keys()]) {
+          const s = next.get(k)!;
+          if (
+            k.startsWith("new:") &&
+            k !== rowKey &&
+            s.kind === "insert" &&
+            Object.keys(s.changes).length === 0
+          ) {
+            next.delete(k);
+          }
+        }
         return next;
       }
       if (entry?.kind === "delete") return prev; // delete-staged rows aren't editable
@@ -165,6 +181,74 @@ export default function DataView({
     setInspector(null);
     setEditing({ rowKey, colIdx, draft: cell == null ? "" : String(cell) });
   };
+
+  /** Toolbar "+ Row": stage a pending insert at the top, edit first column. */
+  const addRow = () => {
+    if (gate) return;
+    const key = `new:${++newCountRef.current}`;
+    setStaged((prev) => {
+      const next = new Map(prev);
+      next.set(key, { kind: "insert", changes: {}, original: null });
+      return next;
+    });
+    setSelectedRow(key);
+    setEditing({ rowKey: key, colIdx: 0, draft: "" });
+  };
+
+  /** Stage (or un-stage) a delete for the selected row. */
+  const deleteSelected = () => {
+    if (!selectedRow || gate) return;
+    const entry = staged.get(selectedRow);
+    if (entry?.kind === "insert") {
+      // Cancel a pending insert instead of "deleting" it.
+      setStaged((prev) => {
+        const next = new Map(prev);
+        next.delete(selectedRow);
+        return next;
+      });
+      setSelectedRow(null);
+      return;
+    }
+    if (entry?.kind === "delete") {
+      // Toggle: restore the row (drops any earlier staged update too).
+      setStaged((prev) => {
+        const next = new Map(prev);
+        next.delete(selectedRow);
+        return next;
+      });
+      return;
+    }
+    if (!window.confirm("Delete this row?")) return;
+    let original = entry?.original ?? null;
+    if (!original) {
+      const [pg, idxStr] = selectedRow.split(":");
+      const idx = Number(idxStr);
+      original = Number(pg) === page && rows[idx] ? rows[idx] : null;
+    }
+    if (!original) return;
+    setStaged((prev) => {
+      const next = new Map(prev);
+      next.set(selectedRow, { kind: "delete", changes: {}, original });
+      return next;
+    });
+  };
+
+  // Delete key on the selected row (never while typing in any input).
+  useEffect(() => {
+    const h = (e: KeyboardEvent) => {
+      if (e.key !== "Delete") return;
+      if (editing || !selectedRow || gate) return;
+      if (
+        e.target instanceof HTMLInputElement ||
+        e.target instanceof HTMLTextAreaElement
+      )
+        return;
+      deleteSelected();
+    };
+    window.addEventListener("keydown", h);
+    return () => window.removeEventListener("keydown", h);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [editing, selectedRow, gate, staged, page, rows]);
 
   const applySort = (next: SortingState) => {
     setSorting(next);
@@ -341,12 +425,29 @@ export default function DataView({
           >
             ↻
           </button>
+          <button
+            className="rounded border border-zinc-700 px-2 py-1 text-zinc-300 hover:bg-zinc-800 disabled:opacity-40"
+            disabled={!!gate}
+            onClick={addRow}
+            title={gate ?? "Stage a new row"}
+          >
+            ＋ Row
+          </button>
+          <button
+            className="rounded border border-zinc-700 px-2 py-1 text-zinc-300 hover:bg-zinc-800 disabled:opacity-40"
+            disabled={!selectedRow || !!gate}
+            onClick={deleteSelected}
+            title={gate ?? "Delete selected row (staged until Save)"}
+          >
+            🗑
+          </button>
           {staged.size > 0 && (
             <button
               className="rounded border border-zinc-700 px-2 py-1 text-zinc-300 hover:bg-zinc-800"
               onClick={() => {
                 setStaged(new Map());
                 setEditing(null);
+                setSelectedRow(null);
               }}
               title="Discard all unsaved changes"
             >
@@ -448,7 +549,15 @@ export default function DataView({
                 className={`absolute top-0 left-0 flex w-full border-b border-zinc-900 text-[12px] hover:bg-zinc-800/40 ${rowCls}`}
                 style={{ transform: `translateY(${vi.start}px)` }}
               >
-                <div className="sticky left-0 z-10 flex h-7 w-14 shrink-0 items-center border-r border-zinc-800 bg-zinc-950 px-2 text-right text-zinc-600">
+                <div
+                  className={`sticky left-0 z-10 flex h-7 w-14 shrink-0 cursor-pointer items-center border-r border-zinc-800 px-2 text-right text-zinc-600 ${
+                    selectedRow === rowKey
+                      ? "bg-emerald-900/60 text-emerald-300"
+                      : "bg-zinc-950"
+                  }`}
+                  onClick={() => setSelectedRow(rowKey)}
+                  title="Select row"
+                >
                   {rowNum}
                 </div>
                 {columns.map((col, ci) => {
