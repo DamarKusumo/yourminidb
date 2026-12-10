@@ -5,6 +5,7 @@ mod db;
 mod e2e;
 mod import;
 mod state;
+mod write;
 
 use state::*;
 
