@@ -8,6 +8,12 @@ import {
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { api } from "../api";
 import type { Cell, ColumnMeta, FkFilter, FkRef, OpenTab, SortCol } from "../types";
+import {
+  editGateReason,
+  overlayRows,
+  parseInput,
+  type StagedMap,
+} from "../stagedEdits";
 import CellInspector, { cellToDisplay } from "./CellInspector";
 
 /** Row shape: index + one Cell per column (column set is dynamic). */
@@ -19,9 +25,16 @@ interface Props {
   tab: OpenTab;
   onBackup: () => void;
   onNavigateFk: (ref: FkRef, fk: FkFilter) => void;
+  /** Task 7: App tracks dirty tabs for close confirms; default noop. */
+  onDirtyChange?: (tabKey: string, dirty: boolean) => void;
 }
 
-export default function DataView({ tab, onBackup, onNavigateFk }: Props) {
+export default function DataView({
+  tab,
+  onBackup,
+  onNavigateFk,
+  onDirtyChange = () => {},
+}: Props) {
   const [columns, setColumns] = useState<ColumnMeta[]>([]);
   const [rows, setRows] = useState<RowData[]>([]);
   const [page, setPage] = useState(1);
@@ -39,6 +52,16 @@ export default function DataView({ tab, onBackup, onNavigateFk }: Props) {
     cell: Cell;
   } | null>(null);
   const [fk, setFk] = useState<FkFilter | null>(tab.initialFk ?? null);
+  const [staged, setStaged] = useState<StagedMap>(new Map());
+  const [editing, setEditing] = useState<{
+    rowKey: string;
+    colIdx: number;
+    draft: string;
+  } | null>(null);
+
+  const gate = editGateReason(columns, tab.kind);
+  /** Set on Escape so the blur handler doesn't commit the cancelled draft. */
+  const cancelEditRef = useRef(false);
 
   const scrollRef = useRef<HTMLDivElement>(null);
 
@@ -46,6 +69,12 @@ export default function DataView({ tab, onBackup, onNavigateFk }: Props) {
   useEffect(() => {
     setFk(tab.initialFk ?? null);
   }, [tab.initialFk]);
+
+  // Tell App whether this tab has unsaved staged edits (close confirms).
+  useEffect(() => {
+    onDirtyChange(tab.key, staged.size > 0);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [staged.size, tab.key]);
 
   const fetchPage = useCallback(
     async (p: number, size: number, sort: SortCol[], filt: string) => {
@@ -96,6 +125,47 @@ export default function DataView({ tab, onBackup, onNavigateFk }: Props) {
     }),
   });
 
+  /** Commit the open editor into the staged map (Enter/blur); Escape cancels. */
+  const commitEdit = () => {
+    if (!editing) return;
+    const { rowKey, colIdx, draft } = editing;
+    setEditing(null);
+    const col = columns[colIdx];
+    if (!col || gate) return;
+    const v = parseInput(draft, col.data_type);
+    setStaged((prev) => {
+      const next = new Map(prev);
+      const entry = next.get(rowKey);
+      if (entry?.kind === "insert") {
+        next.set(rowKey, { ...entry, changes: { ...entry.changes, [col.name]: v } });
+        return next;
+      }
+      if (entry?.kind === "delete") return prev; // delete-staged rows aren't editable
+      // original snapshot: staged entry's, else the fetched row this key points at
+      let original = entry?.original ?? null;
+      if (!original) {
+        const [pg, idxStr] = rowKey.split(":");
+        const idx = Number(idxStr);
+        original = Number(pg) === page && rows[idx] ? rows[idx] : null;
+      }
+      if (!original) return prev;
+      const changes = { ...(entry?.changes ?? {}) };
+      const origVal = original[colIdx] ?? null;
+      if (Object.is(v, origVal)) delete changes[col.name];
+      else changes[col.name] = v;
+      if (Object.keys(changes).length === 0) next.delete(rowKey);
+      else next.set(rowKey, { kind: "update", changes, original });
+      return next;
+    });
+  };
+
+  const startEdit = (rowKey: string, colIdx: number, cell: Cell, stagedKind?: string) => {
+    if (gate || stagedKind === "delete") return;
+    if (typeof cell === "object" && cell !== null && "kind" in cell) return; // json/bytes
+    setInspector(null);
+    setEditing({ rowKey, colIdx, draft: cell == null ? "" : String(cell) });
+  };
+
   const applySort = (next: SortingState) => {
     setSorting(next);
     const sc: SortCol[] = next.map((s) => ({ column: s.id, desc: s.desc ?? false }));
@@ -130,17 +200,19 @@ export default function DataView({ tab, onBackup, onNavigateFk }: Props) {
     getRowId: (_r, i) => String(i),
   });
 
+  // Fetched rows + staged overlay (inserts first, updates/deletes applied).
+  const view = overlayRows(rows, staged, page, columns);
+
   // Virtualizer for rows
   const virtualizer = useVirtualizer({
-    count: rows.length,
+    count: view.length,
     getScrollElement: () => scrollRef.current,
     estimateSize: () => 28,
     overscan: 10,
-    getItemKey: (i) => String(i),
+    getItemKey: (i) => view[i]?.rowKey ?? String(i),
   });
 
   const headerGroups = table.getHeaderGroups();
-  const rowModel = table.getRowModel().rows;
 
   const setPageSizeBoth = (v: number | null, isAll: boolean) => {
     setAllRows(isAll);
@@ -269,6 +341,18 @@ export default function DataView({ tab, onBackup, onNavigateFk }: Props) {
           >
             ↻
           </button>
+          {staged.size > 0 && (
+            <button
+              className="rounded border border-zinc-700 px-2 py-1 text-zinc-300 hover:bg-zinc-800"
+              onClick={() => {
+                setStaged(new Map());
+                setEditing(null);
+              }}
+              title="Discard all unsaved changes"
+            >
+              Undo
+            </button>
+          )}
           <button
             className="rounded border border-emerald-800 bg-emerald-900/40 px-2 py-1 text-emerald-300 hover:bg-emerald-900/70"
             onClick={onBackup}
@@ -343,30 +427,45 @@ export default function DataView({ tab, onBackup, onNavigateFk }: Props) {
           style={{ height: virtualizer.getTotalSize(), minWidth: columns.length * 140 }}
         >
           {virtualizer.getVirtualItems().map((vi) => {
-            const row = rowModel[vi.index];
-            const rowNum = page && pageSize ? (page - 1) * (allRows ? rows.length : pageSize) + vi.index + 1 : vi.index + 1;
+            const entry = view[vi.index];
+            if (!entry) return null;
+            const { row: rowCells, rowKey, kind: stagedKind } = entry;
+            const rowNum =
+              page && pageSize
+                ? (page - 1) * (allRows ? rows.length : pageSize) + vi.index + 1
+                : vi.index + 1;
+            const rowCls =
+              stagedKind === "delete"
+                ? "text-red-400/70 line-through"
+                : stagedKind === "insert"
+                  ? "bg-emerald-900/20"
+                  : "";
             return (
               <div
-                key={row.id}
+                key={rowKey}
                 data-index={vi.index}
                 ref={virtualizer.measureElement}
-                className="absolute top-0 left-0 flex w-full border-b border-zinc-900 text-[12px] hover:bg-zinc-800/40"
+                className={`absolute top-0 left-0 flex w-full border-b border-zinc-900 text-[12px] hover:bg-zinc-800/40 ${rowCls}`}
                 style={{ transform: `translateY(${vi.start}px)` }}
               >
                 <div className="sticky left-0 z-10 flex h-7 w-14 shrink-0 items-center border-r border-zinc-800 bg-zinc-950 px-2 text-right text-zinc-600">
                   {rowNum}
                 </div>
-                {row.getAllCells().map((cell, ci) => {
-                  const col = columns[ci];
-                  const raw = (row.original as RowData)[ci] ?? null;
+                {columns.map((col, ci) => {
+                  const raw = rowCells[ci] ?? null;
                   const disp = cellToDisplay(raw);
+                  const isEditing =
+                    !!editing && editing.rowKey === rowKey && editing.colIdx === ci;
+                  const dirty =
+                    stagedKind === "update" &&
+                    !!staged.get(rowKey)?.changes[col.name];
                   return (
                     <div
-                      key={cell.id}
-                      className={`flex h-7 min-w-36 max-w-72 shrink-0 cursor-pointer items-center gap-1.5 overflow-hidden border-r border-zinc-900 px-2 ${disp.cls}`}
+                      key={col.name}
+                      className={`flex h-7 min-w-36 max-w-72 shrink-0 cursor-pointer items-center gap-1.5 overflow-hidden border-r border-zinc-900 px-2 ${disp.cls} ${dirty ? "bg-amber-900/40" : ""}`}
                       style={{ width: 160 }}
                       onClick={(e) => {
-                        if (!col) return;
+                        if (isEditing) return;
                         // Ctrl/Cmd+click on a non-null FK cell drills into the
                         // referenced table. Empty ref col (SQLite rowid FK) would
                         // make the backend error — skip navigation.
@@ -376,18 +475,47 @@ export default function DataView({ tab, onBackup, onNavigateFk }: Props) {
                           raw !== null &&
                           !col.fk.ref_columns.includes("")
                         ) {
-                          onNavigateFk(col.fk, valuesFor(col.fk, row.original as RowData));
+                          onNavigateFk(col.fk, valuesFor(col.fk, rowCells));
                           return;
                         }
                         setInspector({ col, cell: raw });
                       }}
+                      onDoubleClick={() => startEdit(rowKey, ci, raw, stagedKind)}
                       title={disp.text}
                     >
-                      <span className="truncate">{disp.text}</span>
-                      {disp.badge && (
-                        <span className="shrink-0 rounded bg-zinc-800 px-1 text-[9px] text-zinc-500 uppercase">
-                          {disp.badge}
-                        </span>
+                      {isEditing ? (
+                        <input
+                          autoFocus
+                          className="w-full rounded border border-emerald-600 bg-zinc-950 px-1 text-[12px] text-zinc-100 focus:outline-none"
+                          value={editing.draft}
+                          onChange={(e) =>
+                            setEditing((s) => (s ? { ...s, draft: e.target.value } : s))
+                          }
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter") commitEdit();
+                            else if (e.key === "Escape") {
+                              cancelEditRef.current = true;
+                              setEditing(null);
+                            }
+                          }}
+                          onBlur={() => {
+                            // Escape unmounts the input; skip the blur commit.
+                            if (cancelEditRef.current) {
+                              cancelEditRef.current = false;
+                              return;
+                            }
+                            commitEdit();
+                          }}
+                        />
+                      ) : (
+                        <>
+                          <span className="truncate">{disp.text}</span>
+                          {disp.badge && (
+                            <span className="shrink-0 rounded bg-zinc-800 px-1 text-[9px] text-zinc-500 uppercase">
+                              {disp.badge}
+                            </span>
+                          )}
+                        </>
                       )}
                     </div>
                   );
@@ -397,7 +525,7 @@ export default function DataView({ tab, onBackup, onNavigateFk }: Props) {
           })}
         </div>
 
-        {rows.length === 0 && !loading && (
+        {view.length === 0 && !loading && (
           <div className="p-6 text-center text-sm text-zinc-600">No rows</div>
         )}
       </div>
@@ -424,7 +552,13 @@ export default function DataView({ tab, onBackup, onNavigateFk }: Props) {
             </button>
           </span>
         )}
-        <span className="ml-auto">click a cell to inspect</span>
+        <span className="ml-auto">
+          {staged.size > 0
+            ? `${staged.size} unsaved change${staged.size === 1 ? "" : "s"}`
+            : gate
+              ? gate
+              : "double-click a cell to edit · click to inspect"}
+        </span>
       </div>
 
       {inspector && (
