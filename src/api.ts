@@ -15,6 +15,8 @@ import type {
   Settings,
   StartedJob,
   TableMeta,
+  WriteRowsRequest,
+  WriteRowsResult,
 } from "./types";
 
 export const api = {
@@ -75,6 +77,9 @@ export const api = {
     invoke<string[]>("peek_csv", { filePath, delimiter, hasHeader }),
   startImportCsv: (req: ImportCsvRequest) =>
     invoke<StartedJob>("start_import_csv", { req }),
+
+  writeRows: (req: WriteRowsRequest) =>
+    invoke<WriteRowsResult>("write_rows", { req }),
 };
 
 export function onJobLog(cb: (log: JobLog) => void): Promise<UnlistenFn> {

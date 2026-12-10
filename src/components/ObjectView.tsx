@@ -92,6 +92,7 @@ export default function ObjectView({ tab, conn, onOpenObject, onOpenTable }: Pro
       schema: sc,
       table: r.name,
       level: "table",
+      kind: r.kind,
     });
   };
 

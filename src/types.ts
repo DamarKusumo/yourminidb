@@ -116,6 +116,8 @@ export interface OpenTab {
   schema?: string;
   table: string;
   level: TabLevel;
+  /** TableMeta.kind — "table" | "view" | ...; gates row editing. */
+  kind?: string;
   /** Task 9: FK drill-down filter applied on open. */
   initialFk?: FkFilter | null;
 }
@@ -270,4 +272,26 @@ export interface ImportCsvRequest {
   delimiter: string;
   has_header: boolean;
   mapping: MappingEntry[];
+}
+
+// ---- Row writes (mirror Rust write.rs RowOp: tag = "kind", snake_case) ----
+
+export type RowOp =
+  | { kind: "insert"; values: Record<string, Cell> }
+  | { kind: "update"; where: Record<string, Cell>; set: Record<string, Cell> }
+  | { kind: "delete"; where: Record<string, Cell> };
+
+export interface WriteRowsRequest {
+  connection_id: string;
+  database: string | null;
+  schema: string | null;
+  table: string;
+  dry_run: boolean;
+  ops: RowOp[];
+}
+
+export interface WriteRowsResult {
+  sql: string[];
+  rows_affected: number[];
+  warnings: string[];
 }
