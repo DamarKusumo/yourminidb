@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { open as openFileDialog } from "@tauri-apps/plugin-dialog";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { api } from "./api";
 import type { ConnectionConfig, FkFilter, FkRef, OpenTab, SavedConnection } from "./types";
 import Sidebar, { type BackupRequest } from "./components/Sidebar";
@@ -28,6 +29,32 @@ export default function App() {
   } | null>(null);
   const [importTab, setImportTab] = useState<OpenTab | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [dirtyTabs, setDirtyTabs] = useState<Set<string>>(new Set());
+
+  /** DataView reports staged-edit state; bail out when unchanged (no loop). */
+  const handleDirtyChange = useCallback((key: string, dirty: boolean) => {
+    setDirtyTabs((prev) => {
+      if (prev.has(key) === dirty) return prev;
+      const next = new Set(prev);
+      if (dirty) next.add(key);
+      else next.delete(key);
+      return next;
+    });
+  }, []);
+
+  // Confirm before quitting with unsaved row changes (spec: lifecycle §3).
+  useEffect(() => {
+    const win = getCurrentWindow();
+    const unlisten = win.onCloseRequested(async (event) => {
+      if (dirtyTabs.size === 0) return;
+      if (!window.confirm("You have unsaved row changes. Quit anyway?")) {
+        event.preventDefault();
+      }
+    });
+    return () => {
+      void unlisten.then((f) => f());
+    };
+  }, [dirtyTabs]);
 
   const refreshConnections = useCallback(async () => {
     try {
@@ -102,6 +129,12 @@ export default function App() {
   };
 
   const closeTab = (key: string) => {
+    setDirtyTabs((prev) => {
+      if (!prev.has(key)) return prev;
+      const next = new Set(prev);
+      next.delete(key);
+      return next;
+    });
     setTabs((prev) => {
       const next = prev.filter((t) => t.key !== key);
       setActiveKey((cur) => {
@@ -217,6 +250,12 @@ export default function App() {
                     className="ml-auto rounded px-1 text-zinc-500 hover:text-zinc-200"
                     onClick={(e) => {
                       e.stopPropagation();
+                      if (
+                        dirtyTabs.has(t.key) &&
+                        !window.confirm("This tab has unsaved changes. Close anyway?")
+                      ) {
+                        return;
+                      }
                       closeTab(t.key);
                     }}
                     title="Close"
@@ -229,27 +268,36 @@ export default function App() {
           )}
 
           <div className="min-h-0 flex-1">
-            {activeTab ? (
-              activeTab.level === "table" ? (
-                <DataView
-                  key={activeTab.key}
-                  tab={activeTab}
-                  onBackup={() => setBackupReq({ tab: activeTab, mode: "backup" })}
-                  onNavigateFk={(ref, fk) => openFkTarget(activeTab, ref, fk)}
-                />
-              ) : activeConn ? (
-                <ObjectView
-                  key={activeTab.key}
-                  tab={activeTab}
-                  conn={activeConn}
-                  onOpenObject={(level, name) => {
-                    if (level === "database") openDatabase(activeConn, name);
-                    else openSchema(activeConn, activeTab.database ?? activeConn.database, name);
-                  }}
-                  onOpenTable={openTable}
-                />
-              ) : null
-            ) : (
+            {/* Table tabs stay mounted (hidden when inactive) so staged edits
+                survive tab switches; only the active one is visible. */}
+            {tabs
+              .filter((t) => t.level === "table")
+              .map((t) => (
+                <div
+                  key={t.key}
+                  className={t.key === activeKey ? "h-full" : "hidden"}
+                >
+                  <DataView
+                    tab={t}
+                    onDirtyChange={handleDirtyChange}
+                    onBackup={() => setBackupReq({ tab: t, mode: "backup" })}
+                    onNavigateFk={(ref, fk) => openFkTarget(t, ref, fk)}
+                  />
+                </div>
+              ))}
+            {activeTab && activeTab.level !== "table" && activeConn ? (
+              <ObjectView
+                key={activeTab.key}
+                tab={activeTab}
+                conn={activeConn}
+                onOpenObject={(level, name) => {
+                  if (level === "database") openDatabase(activeConn, name);
+                  else openSchema(activeConn, activeTab.database ?? activeConn.database, name);
+                }}
+                onOpenTable={openTable}
+              />
+            ) : null}
+            {!activeTab && (
               <div className="flex h-full flex-col items-center justify-center gap-2 text-zinc-500">
                 <div className="text-4xl">🗄️</div>
                 <div className="text-sm">
