@@ -37,6 +37,8 @@ INSERT INTO app.orders (user_id, total)
 SELECT u.id, v.total FROM app.users u
 JOIN (VALUES ('a@x.com', 10.5), ('b@x.com', 20.0), ('a@x.com', 30.25)) AS v(email, total)
   ON v.email = u.email;
+CREATE OR REPLACE VIEW app.active_users AS
+  SELECT id, email FROM app.users WHERE active;
 `;
 
 function seed() {
@@ -347,6 +349,43 @@ describe("YourMiniDB row CRUD", () => {
         '//div[contains(@class, "absolute")][.//span[text()="55.5"]]',
       ).isExisting();
       if (stillThere) throw new Error("deleted row still visible after refresh");
+    });
+  });
+
+  it("opens a view from the sidebar read-only", async () => {
+    // The sidebar tree lists views; the tab must carry kind so the gate applies.
+    await step("open view", async () => {
+      await $("span=active_users").click();
+      await browser.waitUntil(
+        async () => (await bodyText()).includes("Views are read-only"),
+        { timeout: 15000, timeoutMsg: "view gate message never appeared" },
+      );
+    });
+
+    await step("affordances disabled", async () => {
+      // Hidden keep-mounted tabs still hold enabled buttons in the DOM —
+      // scope to buttons NOT inside a .hidden ancestor (the active panel).
+      const visible = (label) =>
+        $(
+          `//button[not(ancestor::div[contains(@class, "hidden")])][text()="${label}"]`,
+        );
+      if (await visible("Save…").isEnabled()) {
+        throw new Error("Save enabled on a view");
+      }
+      if (await visible("＋ Row").isEnabled()) {
+        throw new Error("+ Row enabled on a view");
+      }
+    });
+
+    await step("cells not editable", async () => {
+      const row0 = await $("div[data-index=\"0\"]");
+      const cells = await row0.$$("div");
+      await cells[1].doubleClick(); // first data column
+      await browser.pause(400);
+      const editable = await browser.execute(
+        () => !!document.querySelector('div[data-index="0"] input'),
+      );
+      if (editable) throw new Error("editor opened on a view cell");
     });
   });
 

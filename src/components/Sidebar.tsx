@@ -75,6 +75,7 @@ export default function Sidebar({
     database: string | undefined,
     schema: string | undefined,
     table: string,
+    kind?: string,
   ) => {
     const sc =
       schema ?? (conn.db_type === "postgres" ? "public" : conn.db_type === "sqlite" ? "main" : undefined);
@@ -86,6 +87,7 @@ export default function Sidebar({
       schema: sc,
       table,
       level: "table",
+      kind,
     });
   };
 
@@ -266,6 +268,7 @@ function ConnectionNode({
     db: string | undefined,
     sc: string | undefined,
     table: string,
+    kind?: string,
   ) => void;
   onOpenDatabase: (conn: SavedConnection, database: string) => void;
   onOpenSchema: (conn: SavedConnection, database: string, schema: string) => void;
@@ -363,6 +366,7 @@ function DatabaseNode({
     db: string | undefined,
     sc: string | undefined,
     table: string,
+    kind?: string,
   ) => void;
   onOpenDatabase: (conn: SavedConnection, database: string) => void;
   onOpenSchema: (conn: SavedConnection, database: string, schema: string) => void;
@@ -500,6 +504,7 @@ function SchemaNode({
     db: string | undefined,
     sc: string | undefined,
     table: string,
+    kind?: string,
   ) => void;
   onOpenSchema: (conn: SavedConnection, database: string, schema: string) => void;
   onBackup: (req: BackupRequest) => void;
@@ -597,6 +602,7 @@ function TableLeaf({
     db: string | undefined,
     sc: string | undefined,
     table: string,
+    kind?: string,
   ) => void;
   onBackupTable: (
     conn: SavedConnection,
@@ -613,10 +619,10 @@ function TableLeaf({
     <div
       className="group flex cursor-pointer items-center gap-1.5 rounded px-2 py-1 hover:bg-zinc-800/60"
       style={{ paddingLeft: 8 + depth * 12 }}
-      onClick={() => onOpenTable(conn, db, schema, table.name)}
+      onClick={() => onOpenTable(conn, db, schema, table.name, table.kind)}
       onContextMenu={(e) =>
         onMenu(e, [
-          { label: "Open", onClick: () => onOpenTable(conn, db, schema, table.name) },
+          { label: "Open", onClick: () => onOpenTable(conn, db, schema, table.name, table.kind) },
           {
             label: "Backup…",
             onClick: () => onBackupTable(conn, db, schema, table.name, "backup"),

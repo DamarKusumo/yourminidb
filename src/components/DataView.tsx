@@ -38,6 +38,8 @@ interface Props {
   onNavigateFk: (ref: FkRef, fk: FkFilter) => void;
   /** Task 7: App tracks dirty tabs for close confirms; default noop. */
   onDirtyChange?: (tabKey: string, dirty: boolean) => void;
+  /** Keep-mounted tabs stay in the DOM; only the active one may act on Delete. */
+  active?: boolean;
 }
 
 export default function DataView({
@@ -45,6 +47,7 @@ export default function DataView({
   onBackup,
   onNavigateFk,
   onDirtyChange = () => {},
+  active = true,
 }: Props) {
   const [columns, setColumns] = useState<ColumnMeta[]>([]);
   const [rows, setRows] = useState<RowData[]>([]);
@@ -284,7 +287,9 @@ export default function DataView({
   };
 
   // Delete key on the selected row (never while typing in any input).
+  // Hidden keep-mounted tabs must not react — only the active tab does.
   useEffect(() => {
+    if (!active) return;
     const h = (e: KeyboardEvent) => {
       if (e.key !== "Delete") return;
       if (editing || !selectedRow || gate || save?.open) return;
@@ -298,7 +303,7 @@ export default function DataView({
     window.addEventListener("keydown", h);
     return () => window.removeEventListener("keydown", h);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [editing, selectedRow, gate, staged, page, rows, save?.open]);
+  }, [active, editing, selectedRow, gate, staged, page, rows, save?.open]);
 
   /** Phase 1: dry-run to get the SQL, show the preview modal. */
   const startSave = async () => {
@@ -669,9 +674,10 @@ export default function DataView({
                   const disp = cellToDisplay(raw);
                   const isEditing =
                     !!editing && editing.rowKey === rowKey && editing.colIdx === ci;
+                  // Key presence, not truthiness: 0/false/""/NULL are staged edits too.
                   const dirty =
                     stagedKind === "update" &&
-                    !!staged.get(rowKey)?.changes[col.name];
+                    col.name in (staged.get(rowKey)?.changes ?? {});
                   return (
                     <div
                       key={col.name}

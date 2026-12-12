@@ -455,6 +455,81 @@ async fn e2e_postgres_numeric_cell_decodes() {
         .await;
 }
 
+fn jmap(pairs: Vec<(&str, serde_json::Value)>) -> serde_json::Map<String, serde_json::Value> {
+    pairs.into_iter().map(|(k, v)| (k.into(), v)).collect()
+}
+
+/// PG binds carry concrete OIDs: a uuid/timestamptz column bound as text fails
+/// ("uuid = text"). write_rows must cast string binds to the column type.
+#[tokio::test]
+async fn e2e_postgres_write_typed_columns() {
+    use crate::write::{write_rows, RowOp, WriteRowsRequest};
+
+    let pool = build_pool(&pg_cfg("pg-write")).await.expect("pool");
+    let DbPool::Postgres(p) = &pool else {
+        panic!("expected postgres pool");
+    };
+    let _ = sqlx::query("DROP TABLE IF EXISTS app.e2e_write_probe")
+        .execute(p)
+        .await;
+    sqlx::query(
+        "CREATE TABLE app.e2e_write_probe (\
+         id uuid PRIMARY KEY,\
+         ts timestamptz NOT NULL,\
+         note text)",
+    )
+    .execute(p)
+    .await
+    .expect("create probe");
+
+    let id = "11111111-2222-3333-4444-555555555555";
+    let req = |ops: Vec<RowOp>| WriteRowsRequest {
+        connection_id: "x".into(),
+        database: Some("testdb".into()),
+        schema: Some("app".into()),
+        table: "e2e_write_probe".into(),
+        dry_run: false,
+        ops,
+    };
+
+    write_rows(
+        &pool,
+        &req(vec![RowOp::Insert {
+            values: jmap(vec![
+                ("id", serde_json::json!(id)),
+                ("ts", serde_json::json!("2026-01-02 03:04:05+00")),
+                ("note", serde_json::json!("hello")),
+            ]),
+        }]),
+    )
+    .await
+    .expect("insert with uuid/timestamptz strings");
+
+    write_rows(
+        &pool,
+        &req(vec![RowOp::Update {
+            where_: jmap(vec![("id", serde_json::json!(id))]),
+            set: jmap(vec![("note", serde_json::json!("updated"))]),
+        }]),
+    )
+    .await
+    .expect("update keyed by uuid");
+
+    let (note,): (String,) = sqlx::query_as(
+        "SELECT note FROM app.e2e_write_probe WHERE id = $1::uuid AND ts = $2::timestamptz",
+    )
+    .bind(id)
+    .bind("2026-01-02 03:04:05+00")
+    .fetch_one(p)
+    .await
+    .expect("verify");
+    assert_eq!(note, "updated");
+
+    let _ = sqlx::query("DROP TABLE app.e2e_write_probe")
+        .execute(p)
+        .await;
+}
+
 #[tokio::test]
 async fn e2e_mysql_connect_query_backup_restore() {
     let app = test_app().await;

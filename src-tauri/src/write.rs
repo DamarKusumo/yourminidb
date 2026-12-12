@@ -2,6 +2,7 @@
 
 use crate::state::{quote_ident, DbPool, Dialect};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -136,13 +137,43 @@ pub fn preview_sql(d: Dialect, table_ref: &str, ops: &[RowOp]) -> Result<Vec<Str
     Ok(out)
 }
 
+/// PG-only cast suffix for a column type when the bound value arrives as text
+/// (uuid/timestamptz/json/… have no `= text` operator and reject text assignment).
+fn pg_cast(data_type: &str) -> &'static str {
+    match data_type.to_ascii_lowercase().as_str() {
+        "uuid" => "::uuid",
+        "json" => "::json",
+        "jsonb" => "::jsonb",
+        "date" => "::date",
+        "timestamp without time zone" => "::timestamp",
+        "timestamp with time zone" => "::timestamptz",
+        "time without time zone" => "::time",
+        "time with time zone" => "::timetz",
+        "interval" => "::interval",
+        "bytea" => "::bytea",
+        _ => "",
+    }
+}
+
+fn cast_for(pg: bool, dtypes: &HashMap<String, String>, col: &str) -> &'static str {
+    if !pg {
+        return "";
+    }
+    dtypes.get(col).map(|d| pg_cast(d)).unwrap_or("")
+}
+
 /// Typed bind: native types per JSON kind; bool → 0/1 integer on MySQL
 /// (strict mode rejects the string 'true'; spec Decisions §4).
+/// `$cast` is appended after string/NULL binds (PG column-type casts).
 macro_rules! bind_val {
-    ($args:expr, $v:expr, $to_bool:expr) => {
+    ($args:expr, $v:expr, $to_bool:expr, $cast:expr) => {
         match $v {
             serde_json::Value::Null => {
                 $args.push_bind(Option::<String>::None);
+                let c: &str = $cast;
+                if !c.is_empty() {
+                    $args.push(c);
+                }
             }
             serde_json::Value::Bool(b) => {
                 $args.push_bind(($to_bool)(*b));
@@ -158,9 +189,17 @@ macro_rules! bind_val {
             }
             serde_json::Value::String(s) => {
                 $args.push_bind(s.clone());
+                let c: &str = $cast;
+                if !c.is_empty() {
+                    $args.push(c);
+                }
             }
             other => {
                 $args.push_bind(other.to_string());
+                let c: &str = $cast;
+                if !c.is_empty() {
+                    $args.push(c);
+                }
             }
         }
     };
@@ -185,10 +224,26 @@ pub async fn write_rows(pool: &DbPool, req: &WriteRowsRequest) -> Result<WriteRo
         });
     }
 
+    // Column types only matter for PG casts; other dialects bind text natively.
+    let dtypes: HashMap<String, String> = if matches!(pool, DbPool::Postgres(_)) {
+        crate::db::get_table_metadata(
+            pool,
+            req.database.as_deref(),
+            req.schema.as_deref(),
+            &req.table,
+        )
+        .await?
+        .into_iter()
+        .map(|c| (c.name, c.data_type))
+        .collect()
+    } else {
+        HashMap::new()
+    };
+
     // Macro (not a generic fn) because sqlx QueryBuilder needs concrete DB
     // types — same constraint documented on import_via! in import.rs.
     macro_rules! apply_via {
-        ($p:expr, $to_bool:expr) => {{
+        ($p:expr, $to_bool:expr, $pg_casts:expr) => {{
             let mut tx = $p.begin().await.map_err(|e| e.to_string())?;
             let mut rows_affected: Vec<u64> = Vec::new();
             for (i, op) in req.ops.iter().enumerate() {
@@ -199,13 +254,18 @@ pub async fn write_rows(pool: &DbPool, req: &WriteRowsRequest) -> Result<WriteRo
                             .map(|c| quote_ident(c, d))
                             .collect::<Vec<_>>()
                             .join(", ");
-                        let mut qb =
-                            sqlx::QueryBuilder::new(format!("INSERT INTO {tr} ({col_list}) "));
-                        qb.push_values(std::iter::once(values), |mut row, vals| {
-                            for (_c, v) in vals {
-                                bind_val!(row, v, $to_bool);
+                        // Hand-rolled single row: push_values can't append a
+                        // per-column cast after each bind.
+                        let mut qb = sqlx::QueryBuilder::new(format!(
+                            "INSERT INTO {tr} ({col_list}) VALUES ("
+                        ));
+                        for (j, (c, v)) in values.iter().enumerate() {
+                            if j > 0 {
+                                qb.push(", ");
                             }
-                        });
+                            bind_val!(qb, v, $to_bool, cast_for($pg_casts, &dtypes, c));
+                        }
+                        qb.push(")");
                         qb.build().execute(&mut *tx).await
                     }
                     RowOp::Update { where_, set } => {
@@ -224,15 +284,15 @@ pub async fn write_rows(pool: &DbPool, req: &WriteRowsRequest) -> Result<WriteRo
                             .map(|c| format!("{} = ", quote_ident(c, d)))
                             .collect();
                         let mut qb = sqlx::QueryBuilder::new(format!("UPDATE {tr} SET "));
-                        for (j, (_c, v)) in set.iter().enumerate() {
+                        for (j, (c, v)) in set.iter().enumerate() {
                             if j > 0 {
                                 qb.push(", ");
                             }
                             qb.push(set_pref[j].as_str());
-                            bind_val!(qb, v, $to_bool);
+                            bind_val!(qb, v, $to_bool, cast_for($pg_casts, &dtypes, c));
                         }
                         qb.push(" WHERE ");
-                        for (j, (_c, v)) in where_.iter().enumerate() {
+                        for (j, (c, v)) in where_.iter().enumerate() {
                             if j > 0 {
                                 qb.push(" AND ");
                             }
@@ -240,7 +300,7 @@ pub async fn write_rows(pool: &DbPool, req: &WriteRowsRequest) -> Result<WriteRo
                                 qb.push(w_null[j].as_str());
                             } else {
                                 qb.push(w_eq[j].as_str());
-                                bind_val!(qb, v, $to_bool);
+                                bind_val!(qb, v, $to_bool, cast_for($pg_casts, &dtypes, c));
                             }
                         }
                         qb.build().execute(&mut *tx).await
@@ -255,7 +315,7 @@ pub async fn write_rows(pool: &DbPool, req: &WriteRowsRequest) -> Result<WriteRo
                             .map(|c| format!("{} = ", quote_ident(c, d)))
                             .collect();
                         let mut qb = sqlx::QueryBuilder::new(format!("DELETE FROM {tr} WHERE "));
-                        for (j, (_c, v)) in where_.iter().enumerate() {
+                        for (j, (c, v)) in where_.iter().enumerate() {
                             if j > 0 {
                                 qb.push(" AND ");
                             }
@@ -263,7 +323,7 @@ pub async fn write_rows(pool: &DbPool, req: &WriteRowsRequest) -> Result<WriteRo
                                 qb.push(w_null[j].as_str());
                             } else {
                                 qb.push(w_eq[j].as_str());
-                                bind_val!(qb, v, $to_bool);
+                                bind_val!(qb, v, $to_bool, cast_for($pg_casts, &dtypes, c));
                             }
                         }
                         qb.build().execute(&mut *tx).await
@@ -297,9 +357,9 @@ pub async fn write_rows(pool: &DbPool, req: &WriteRowsRequest) -> Result<WriteRo
         }};
     }
     match pool {
-        DbPool::Postgres(p) => apply_via!(p, |b: bool| b),
-        DbPool::MySql(p) => apply_via!(p, |b: bool| if b { 1u8 } else { 0u8 }),
-        DbPool::Sqlite(p) => apply_via!(p, |b: bool| b),
+        DbPool::Postgres(p) => apply_via!(p, |b: bool| b, true),
+        DbPool::MySql(p) => apply_via!(p, |b: bool| if b { 1u8} else { 0u8 }, false),
+        DbPool::Sqlite(p) => apply_via!(p, |b: bool| b, false),
     }
 }
 

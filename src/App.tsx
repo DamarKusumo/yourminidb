@@ -279,6 +279,7 @@ export default function App() {
                 >
                   <DataView
                     tab={t}
+                    active={t.key === activeKey}
                     onDirtyChange={handleDirtyChange}
                     onBackup={() => setBackupReq({ tab: t, mode: "backup" })}
                     onNavigateFk={(ref, fk) => openFkTarget(t, ref, fk)}
