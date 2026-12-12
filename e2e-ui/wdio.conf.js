@@ -45,7 +45,7 @@ function stopDevServer() {
 
 export const config = {
   runner: "local",
-  specs: ["./test/critical-path.test.js"],
+  specs: ["./test/critical-path.test.js", "./test/row-crud.test.js"],
   maxInstances: 1,
   logLevel: "warn",
   waitforTimeout: 15000,

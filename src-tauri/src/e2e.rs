@@ -407,6 +407,55 @@ async fn e2e_postgres_table_metadata_fk() {
 }
 
 #[tokio::test]
+async fn e2e_postgres_numeric_cell_decodes() {
+    let pool = build_pool(&pg_cfg("pg-num")).await.expect("pool");
+    let DbPool::Postgres(p) = &pool else {
+        panic!("expected postgres pool");
+    };
+    let _ = sqlx::query("DROP TABLE IF EXISTS app.e2e_num_probe")
+        .execute(p)
+        .await;
+    sqlx::query("CREATE TABLE app.e2e_num_probe (id int PRIMARY KEY, amount numeric)")
+        .execute(p)
+        .await
+        .expect("create probe");
+    sqlx::query("INSERT INTO app.e2e_num_probe (id, amount) VALUES (1, 10.5)")
+        .execute(p)
+        .await
+        .expect("insert");
+    let res = query_data(
+        &pool,
+        &QueryRequest {
+            connection_id: "x".into(),
+            database: Some("testdb".into()),
+            schema: Some("app".into()),
+            table: "e2e_num_probe".into(),
+            page: 1,
+            page_size: Some(10),
+            sort: vec![],
+            filter: String::new(),
+            fk: None,
+        },
+    )
+    .await
+    .expect("query");
+    let cell = &res.rows[0][1];
+    assert_eq!(
+        cell.get("kind").and_then(|k| k.as_str()),
+        Some("decimal"),
+        "numeric must decode as decimal, got {cell}"
+    );
+    assert_eq!(
+        cell.get("v").and_then(|v| v.as_str()),
+        Some("10.5"),
+        "got {cell}"
+    );
+    let _ = sqlx::query("DROP TABLE app.e2e_num_probe")
+        .execute(p)
+        .await;
+}
+
+#[tokio::test]
 async fn e2e_mysql_connect_query_backup_restore() {
     let app = test_app().await;
     let cfg = my_cfg("my1");
