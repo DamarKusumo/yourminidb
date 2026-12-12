@@ -1,0 +1,36 @@
+workflows:
+  release-macos:
+    name: YourMiniDB macOS release
+    instance_type: mac_mini_m2
+    environment:
+      groups:
+        # GH_TOKEN (PAT with repo scope) — create this group in the Codemagic UI
+        - github
+    triggering:
+      events:
+        - tag
+      tag_patterns:
+        - pattern: "v*"
+          include: true
+    scripts:
+      - name: Install Rust
+        script: |
+          if ! command -v cargo >/dev/null; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+          fi
+          source "$HOME/.cargo/env" && rustc --version
+      - name: Install frontend dependencies
+        script: npm ci
+      - name: Build
+        script: |
+          source "$HOME/.cargo/env"
+          npx tauri build
+      - name: Upload to GitHub release
+        script: |
+          gh release view "$CM_TAG" --repo "$CM_REPO_SLUG" >/dev/null 2>&1 || \
+            gh release create "$CM_TAG" --repo "$CM_REPO_SLUG" \
+              --title "YourMiniDB $CM_TAG" --notes "Build of $CM_TAG."
+          gh release upload "$CM_TAG" src-tauri/target/release/bundle/dmg/*.dmg \
+            --repo "$CM_REPO_SLUG" --clobber
+    artifacts:
+      - src-tauri/target/release/bundle/dmg/*.dmg
