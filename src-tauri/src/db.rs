@@ -968,8 +968,9 @@ fn temporal_cell(s: String) -> Value {
 }
 
 // Monomorphic per-driver decode: sqlx `Row` alone doesn't carry Decode bounds.
+// `, decimal` opts into the rust_decimal try_get — Sqlite has no Decode impl for it.
 macro_rules! decode_impl {
-    ($fname:ident, $rowty:ty) => {
+    ($fname:ident, $rowty:ty $(, $dec:ident)?) => {
         fn $fname(row: &$rowty, idx: usize, type_hint: &str) -> Value {
             let tn = type_hint.to_uppercase();
 
@@ -996,6 +997,10 @@ macro_rules! decode_impl {
                 }
             }
             if tn.contains("NUMERIC") || tn.contains("DECIMAL") {
+                $( if let Ok(Some(v)) = row.try_get::<Option<rust_decimal::Decimal>, _>(idx) {
+                    let _ = stringify!($dec); // repeats only when `, decimal` was passed
+                    return json!({ "kind": "decimal", "v": v.to_string() });
+                } )?
                 if let Ok(Some(v)) = row.try_get::<Option<String>, _>(idx) {
                     return json!({ "kind": "decimal", "v": v });
                 }
@@ -1070,8 +1075,8 @@ macro_rules! decode_impl {
     };
 }
 
-decode_impl!(decode_pg, sqlx::postgres::PgRow);
-decode_impl!(decode_my, sqlx::mysql::MySqlRow);
+decode_impl!(decode_pg, sqlx::postgres::PgRow, decimal);
+decode_impl!(decode_my, sqlx::mysql::MySqlRow, decimal);
 decode_impl!(decode_sl, sqlx::sqlite::SqliteRow);
 
 #[cfg(test)]

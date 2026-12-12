@@ -32,6 +32,8 @@ sqlx = { version = "0.8", features = [
   "json",
 ] }
 rusqlite = { version = "0.32", features = ["bundled", "backup"] }
+# PG/MySQL NUMERIC decodes to this — String/f64 try_get both reject it.
+rust_decimal = "1"
 # Without an explicit platform store keyring silently uses its in-memory mock
 # on that OS — saves succeed but passwords vanish on restart.
 keyring = { version = "3", features = [

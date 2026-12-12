@@ -20,6 +20,7 @@ import {
   editGateReason,
   overlayRows,
   parseInput,
+  rawCell,
   stagedToOps,
   type StagedMap,
 } from "../stagedEdits";
@@ -81,8 +82,19 @@ export default function DataView({
   const gate = editGateReason(columns, tab.kind);
   /** Set on Escape so the blur handler doesn't commit the cancelled draft. */
   const cancelEditRef = useRef(false);
+  /** Deferred inspector open so a double-click cancels it (edit wins). */
+  const inspectorTimerRef = useRef<number | null>(null);
 
   const scrollRef = useRef<HTMLDivElement>(null);
+
+  useEffect(
+    () => () => {
+      if (inspectorTimerRef.current !== null) {
+        window.clearTimeout(inspectorTimerRef.current);
+      }
+    },
+    [],
+  );
 
   // App hands a fresh initialFk object per FK navigation → refetch with it.
   useEffect(() => {
@@ -183,9 +195,13 @@ export default function DataView({
       }
       if (!original) return prev;
       const changes = { ...(entry?.changes ?? {}) };
-      const origVal = original[colIdx] ?? null;
-      if (Object.is(v, origVal)) delete changes[col.name];
-      else changes[col.name] = v;
+      // Compare via raw value + String(): "10.5" (decimal cell) equals 10.5.
+      const origVal = rawCell(original[colIdx] ?? null);
+      if (String(v) === String(origVal) && (v === null) === (origVal === null)) {
+        delete changes[col.name];
+      } else {
+        changes[col.name] = v;
+      }
       if (Object.keys(changes).length === 0) next.delete(rowKey);
       else next.set(rowKey, { kind: "update", changes, original });
       return next;
@@ -194,9 +210,25 @@ export default function DataView({
 
   const startEdit = (rowKey: string, colIdx: number, cell: Cell, stagedKind?: string) => {
     if (gate || stagedKind === "delete") return;
-    if (typeof cell === "object" && cell !== null && "kind" in cell) return; // json/bytes
+    // Only kinds with no round-trippable value stay read-only (spec: json/bytes;
+    // "unknown" is a `<type>` placeholder). text/decimal/uuid/temporal edit fine.
+    if (
+      cell !== null &&
+      typeof cell === "object" &&
+      "kind" in cell &&
+      (cell.kind === "json" || cell.kind === "bytes" || cell.kind === "unknown")
+    ) {
+      return;
+    }
+    cancelEditRef.current = false; // stale Escape flag must not eat this edit's blur
     setInspector(null);
-    setEditing({ rowKey, colIdx, draft: cell == null ? "" : String(cell) });
+    const draft =
+      cell == null
+        ? ""
+        : typeof cell === "object" && "kind" in cell
+          ? String(cell.v)
+          : String(cell);
+    setEditing({ rowKey, colIdx, draft });
   };
 
   /** Toolbar "+ Row": stage a pending insert at the top, edit first column. */
@@ -209,6 +241,7 @@ export default function DataView({
       return next;
     });
     setSelectedRow(key);
+    cancelEditRef.current = false;
     setEditing({ rowKey: key, colIdx: 0, draft: "" });
   };
 
@@ -373,8 +406,8 @@ export default function DataView({
 
   return (
     <div className="relative flex h-full flex-col">
-      {/* Toolbar */}
-      <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-zinc-800 bg-zinc-900/40 px-3 py-1.5 text-xs">
+      {/* Toolbar — z above CellInspector (z-30) so Save/insert stay clickable */}
+      <div className="relative z-40 flex shrink-0 flex-wrap items-center gap-2 border-b border-zinc-800 bg-zinc-900/40 px-3 py-1.5 text-xs">
         <span className="font-medium text-zinc-300">
           {tab.connectionName}
           {tab.schema ? ` / ${tab.schema}` : ""}
@@ -658,9 +691,22 @@ export default function DataView({
                           onNavigateFk(col.fk, valuesFor(col.fk, rowCells));
                           return;
                         }
-                        setInspector({ col, cell: raw });
+                        // Defer: a double-click cancels this and opens the editor.
+                        if (inspectorTimerRef.current !== null) {
+                          window.clearTimeout(inspectorTimerRef.current);
+                        }
+                        inspectorTimerRef.current = window.setTimeout(() => {
+                          inspectorTimerRef.current = null;
+                          setInspector({ col, cell: raw });
+                        }, 250);
                       }}
-                      onDoubleClick={() => startEdit(rowKey, ci, raw, stagedKind)}
+                      onDoubleClick={() => {
+                        if (inspectorTimerRef.current !== null) {
+                          window.clearTimeout(inspectorTimerRef.current);
+                          inspectorTimerRef.current = null;
+                        }
+                        startEdit(rowKey, ci, raw, stagedKind);
+                      }}
                       title={disp.text}
                     >
                       {isEditing ? (
@@ -710,8 +756,8 @@ export default function DataView({
         )}
       </div>
 
-      {/* Status bar */}
-      <div className="flex h-6 shrink-0 items-center gap-4 border-t border-zinc-800 bg-zinc-900 px-3 text-[11px] text-zinc-500">
+      {/* Status bar — z above CellInspector so the FK-clear button stays reachable */}
+      <div className="relative z-40 flex h-6 shrink-0 items-center gap-4 border-t border-zinc-800 bg-zinc-900 px-3 text-[11px] text-zinc-500">
         <span>
           {rows.length} row{rows.length === 1 ? "" : "s"}
           {!allRows && pageSize > 0 && ` · page size ${pageSize}`}

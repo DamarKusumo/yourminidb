@@ -22,14 +22,26 @@ export function editGateReason(columns: ColumnMeta[], tabKind?: string): string 
   return null;
 }
 
-/** PK columns' original values if a PK exists, else ALL original values. */
+/** Unwrap {kind,v} cells to their raw value (grid stores text/decimal/… wrapped). */
+export function rawCell(c: Cell): Cell {
+  if (c !== null && typeof c === "object" && "kind" in c) return c.v as Cell;
+  return c;
+}
+
+/**
+ * PK columns' original values if a PK exists, else ALL original values.
+ * Values are coerced to their column type — PG binds carry concrete OIDs, so
+ * `WHERE intcol = '1'` (text) has no operator; `WHERE intcol = 1` does.
+ */
 export function buildWhere(columns: ColumnMeta[], original: Cell[]): Record<string, Cell> {
   const pk = columns.filter((c) => c.primary_key);
   const use = pk.length ? pk : columns;
   const out: Record<string, Cell> = {};
   for (const c of use) {
     const idx = columns.findIndex((x) => x.name === c.name);
-    out[c.name] = idx >= 0 ? (original[idx] ?? null) : null;
+    const rv = idx >= 0 ? rawCell(original[idx] ?? null) : null;
+    // "" stays "" (empty input means NULL only when typing, not in stored data)
+    out[c.name] = typeof rv === "string" && rv !== "" ? parseInput(rv, c.data_type) : rv;
   }
   return out;
 }
