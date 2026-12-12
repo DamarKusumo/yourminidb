@@ -2,15 +2,14 @@ name: Release
 
 on:
   push:
-    branches: [main]
-  workflow_dispatch:
+    tags: ["v*"]
 
 permissions:
   contents: write
 
 jobs:
   # actions/checkout cannot clone SHA-256 object-format repos (actions/checkout#1843).
-  # Create the shared tag once so the matrix does not race on createRelease.
+  # Create the release once so the matrix does not race on createRelease.
   prepare-release:
     runs-on: ubuntu-latest
     steps:
@@ -18,11 +17,11 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          if ! gh release view latest --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release create latest --repo "$GITHUB_REPOSITORY" \
-              --title "YourMiniDB (Latest Main Build)" \
+          if ! gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+              --title "YourMiniDB $GITHUB_REF_NAME" \
               --target "$GITHUB_SHA" \
-              --notes "Latest build from main."
+              --notes "Build of $GITHUB_REF_NAME."
           fi
 
   release:
@@ -82,8 +81,8 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
-          tagName: latest
-          releaseName: YourMiniDB (Latest Main Build)
+          tagName: ${{ github.ref_name }}
+          releaseName: YourMiniDB ${{ github.ref_name }}
           prerelease: false
           draft: false
           args: ${{ matrix.args }}
